@@ -1,0 +1,26 @@
+Manifest-Version: 1.0
+Bundle-ManifestVersion: 2
+Bundle-Name: AbapKit AI - SAP Development Assistant (BYOK)
+Bundle-SymbolicName: com.abapkit.eclipse.ai;singleton:=true
+Bundle-Version: 1.0.0
+Bundle-Activator: com.abapkit.eclipse.ai.Activator
+Bundle-Vendor: AbapKit Local
+Require-Bundle: org.eclipse.ui,
+ org.eclipse.core.runtime,
+ org.eclipse.core.resources,
+ org.eclipse.core.jobs,
+ org.eclipse.jface.text,
+ org.eclipse.ui.editors,
+ org.eclipse.ui.workbench.texteditor,
+ org.eclipse.equinox.security
+Import-Package: com.sap.adt.communication.destinations;resolution:=optional,
+ com.sap.adt.destinations.model;resolution:=optional,
+ com.sap.adt.project;resolution:=optional
+Bundle-RequiredExecutionEnvironment: JavaSE-21
+Automatic-Module-Name: com.abapkit.eclipse.ai
+Bundle-ActivationPolicy: lazy
+Export-Package: com.abapkit.core,
+ com.abapkit.eclipse.ai,
+ com.abapkit.eclipse.ai.handlers,
+ com.abapkit.eclipse.ai.preferences,
+ com.abapkit.eclipse.ai.ui

@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?eclipse version="3.4"?>
+<plugin>
+
+   <!-- Views -->
+   <extension point="org.eclipse.ui.views">
+      <category
+            id="com.abapkit.eclipse.ai.category"
+            name="AbapKit AI">
+      </category>
+      <view
+            id="com.abapkit.eclipse.ai.ui.ChatView"
+            name="AbapKit AI Chat"
+            category="com.abapkit.eclipse.ai.category"
+            class="com.abapkit.eclipse.ai.ui.ChatView"
+            restorable="true"
+            allowMultiple="false">
+      </view>
+   </extension>
+
+   <!-- Dock ChatView on the right side like VS Code Copilot Chat -->
+   <extension point="org.eclipse.ui.perspectiveExtensions">
+      <perspectiveExtension targetID="com.sap.adt.ui.perspective">
+         <view
+               id="com.abapkit.eclipse.ai.ui.ChatView"
+               relative="org.eclipse.ui.editorss"
+               relationship="right"
+               ratio="0.72"
+               visible="true"
+               minimized="false"/>
+         <viewShortcut id="com.abapkit.eclipse.ai.ui.ChatView"/>
+      </perspectiveExtension>
+      <perspectiveExtension targetID="org.eclipse.jdt.ui.JavaPerspective">
+         <view
+               id="com.abapkit.eclipse.ai.ui.ChatView"
+               relative="org.eclipse.ui.editorss"
+               relationship="right"
+               ratio="0.72"
+               visible="true"
+               minimized="false"/>
+         <viewShortcut id="com.abapkit.eclipse.ai.ui.ChatView"/>
+      </perspectiveExtension>
+      <perspectiveExtension targetID="*">
+         <viewShortcut id="com.abapkit.eclipse.ai.ui.ChatView"/>
+      </perspectiveExtension>
+   </extension>
+
+   <!-- Preferences -->
+   <extension point="org.eclipse.ui.preferencePages">
+      <page
+            id="com.abapkit.eclipse.ai.preferences.AbapKitPreferencePage"
+            name="AbapKit AI (BYOK)"
+            class="com.abapkit.eclipse.ai.preferences.AbapKitPreferencePage">
+      </page>
+      <page
+            id="com.abapkit.eclipse.ai.preferences.SapConnectionsPreferencePage"
+            name="SAP Connections &amp; MCP"
+            category="com.abapkit.eclipse.ai.preferences.AbapKitPreferencePage"
+            class="com.abapkit.eclipse.ai.preferences.SapConnectionsPreferencePage">
+      </page>
+   </extension>
+
+   <extension point="org.eclipse.core.runtime.preferences">
+      <initializer class="com.abapkit.eclipse.ai.preferences.PreferenceInitializer"/>
+   </extension>
+
+   <!-- Commands -->
+   <extension point="org.eclipse.ui.commands">
+      <category
+            id="com.abapkit.eclipse.ai.commands.category"
+            name="AbapKit AI">
+      </category>
+      <command
+            id="com.abapkit.eclipse.ai.commands.openChat"
+            name="Open AbapKit AI Chat"
+            categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command
+            id="com.abapkit.eclipse.ai.commands.explainCode"
+            name="Explain Selected Code"
+            categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command
+            id="com.abapkit.eclipse.ai.commands.fixCode"
+            name="Fix Selected Code"
+            categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command
+            id="com.abapkit.eclipse.ai.commands.reviewCode"
+            name="Review Selected Code"
+            categoryId="com.abapkit.eclipse.ai.commands.category"/>
+   </extension>
+
+   <!-- Handlers -->
+   <extension point="org.eclipse.ui.handlers">
+      <handler
+            commandId="com.abapkit.eclipse.ai.commands.openChat"
+            class="com.abapkit.eclipse.ai.handlers.OpenChatHandler"/>
+      <handler
+            commandId="com.abapkit.eclipse.ai.commands.explainCode"
+            class="com.abapkit.eclipse.ai.handlers.ExplainCodeHandler"/>
+      <handler
+            commandId="com.abapkit.eclipse.ai.commands.fixCode"
+            class="com.abapkit.eclipse.ai.handlers.FixCodeHandler"/>
+      <handler
+            commandId="com.abapkit.eclipse.ai.commands.reviewCode"
+            class="com.abapkit.eclipse.ai.handlers.ReviewCodeHandler"/>
+   </extension>
+
+   <!-- Key Bindings (avoiding SAP ADT Ctrl+Shift+A and Eclipse Ctrl+Shift+E) -->
+   <extension point="org.eclipse.ui.bindings">
+      <key
+            commandId="com.abapkit.eclipse.ai.commands.openChat"
+            schemeId="org.eclipse.ui.defaultAcceleratorConfiguration"
+            sequence="Ctrl+Alt+K"/>
+      <key
+            commandId="com.abapkit.eclipse.ai.commands.explainCode"
+            schemeId="org.eclipse.ui.defaultAcceleratorConfiguration"
+            sequence="Ctrl+Alt+X"/>
+   </extension>
+
+   <!-- Menus -->
+   <extension point="org.eclipse.ui.menus">
+      <menuContribution allPopups="false" locationURI="menu:org.eclipse.ui.main.menu">
+         <menu id="com.abapkit.eclipse.ai.menu" label="AbapKit AI" mnemonic="A">
+            <command commandId="com.abapkit.eclipse.ai.commands.openChat" label="Open Chat" style="push"/>
+            <separator name="sep1" visible="true"/>
+            <command commandId="com.abapkit.eclipse.ai.commands.explainCode" label="Explain Selected Code" style="push"/>
+            <command commandId="com.abapkit.eclipse.ai.commands.fixCode" label="Fix Selected Code" style="push"/>
+            <command commandId="com.abapkit.eclipse.ai.commands.reviewCode" label="Review Selected Code" style="push"/>
+         </menu>
+      </menuContribution>
+
+      <menuContribution allPopups="false" locationURI="popup:org.eclipse.ui.popup.any?after=additions">
+         <menu id="com.abapkit.eclipse.ai.popup" label="AbapKit AI">
+            <command commandId="com.abapkit.eclipse.ai.commands.explainCode" label="Explain Code" style="push"/>
+            <command commandId="com.abapkit.eclipse.ai.commands.fixCode" label="Fix Code" style="push"/>
+            <command commandId="com.abapkit.eclipse.ai.commands.reviewCode" label="Review Code" style="push"/>
+            <visibleWhen checkEnabled="false">
+               <with variable="selection">
+                  <instanceof value="org.eclipse.jface.text.ITextSelection"/>
+               </with>
+            </visibleWhen>
+         </menu>
+      </menuContribution>
+   </extension>
+
+</plugin>

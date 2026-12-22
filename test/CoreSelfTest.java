@@ -1,0 +1,588 @@
+import com.abapkit.core.AdtProjectScanner;
+import com.abapkit.core.AgentOrchestrator;
+import com.abapkit.core.ByokLlmClient;
+import com.abapkit.core.ChatHistoryStore;
+import com.abapkit.core.CheckpointStore;
+import com.abapkit.core.ContextCompactor;
+import com.abapkit.core.CustomObjectScanner;
+import com.abapkit.core.HookRunner;
+import com.abapkit.core.Json;
+import com.abapkit.core.LlmConfig;
+import com.abapkit.core.LlmProvider;
+import com.abapkit.core.LocalWorkspaceTools;
+import com.abapkit.core.McpStdioClient;
+import com.abapkit.core.McpTool;
+import com.abapkit.core.MemoryStore;
+import com.abapkit.core.ModelCatalogService;
+import com.abapkit.core.ModelRouter;
+import com.abapkit.core.PermissionPolicy;
+import com.abapkit.core.PermissionPolicy.ChatMode;
+import com.abapkit.core.PermissionPolicy.Decision;
+import com.abapkit.core.PlanChecklistParser;
+import com.abapkit.core.ProjectRulesLoader;
+import com.abapkit.core.SapConnectionConfig;
+import com.abapkit.core.SapLogonGuard;
+import com.abapkit.core.SapSystemProfile;
+import com.abapkit.core.SessionTelemetry;
+import com.abapkit.core.SubAgentManager;
+import com.abapkit.core.SystemSafetyPolicy;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public final class CoreSelfTest {
+    public static void main(String[] args) throws Exception {
+        testJson();
+        testLogonGuard();
+        testModelCatalogAndRouter();
+        testLiveJavaToNodeMcpAndByokLoop();
+        System.out.println("ALL CORE SELF-TESTS PASSED");
+    }
+
+    private static void testModelCatalogAndRouter() throws Exception {
+        // Key-prefix auto-detection
+        check(ModelCatalogService.detectFromApiKey("sk-ant-api03-xyz").provider() == LlmProvider.ANTHROPIC, "Detect Anthropic");
+        check(ModelCatalogService.detectFromApiKey("AIzaSyTest123").provider() == LlmProvider.GEMINI, "Detect Gemini");
+        check(ModelCatalogService.detectFromApiKey("sk-or-v1-abc").baseUrl().contains("openrouter.ai"), "Detect OpenRouter");
+        check(ModelCatalogService.detectFromApiKey("gsk_abc123").baseUrl().contains("groq.com"), "Detect Groq");
+        check(ModelCatalogService.detectFromApiKey("sk-proj-xyz").baseUrl().contains("api.openai.com"), "Detect OpenAI");
+        check(ModelCatalogService.detectFromApiKey("custom-token") == null, "Unknown key returns null");
+
+        // Tier classification
+        check(ModelCatalogService.classifyTier("claude-3-5-haiku-latest") == ModelCatalogService.Tier.FAST, "haiku = FAST");
+        check(ModelCatalogService.classifyTier("gpt-4.1-mini") == ModelCatalogService.Tier.FAST, "mini = FAST");
+        check(ModelCatalogService.classifyTier("claude-sonnet-4-20250514") == ModelCatalogService.Tier.BALANCED, "sonnet = BALANCED");
+        check(ModelCatalogService.classifyTier("claude-opus-4-20250514") == ModelCatalogService.Tier.REASONING, "opus = REASONING");
+        check(ModelCatalogService.classifyTier("o3") == ModelCatalogService.Tier.REASONING, "o3 = REASONING");
+        check(ModelCatalogService.classifyTier("gemini-2.5-pro") == ModelCatalogService.Tier.REASONING, "gemini-2.5-pro = REASONING");
+
+        ModelCatalogService.clearCache();
+        check(ModelCatalogService.getCachedModels(LlmProvider.ANTHROPIC, "https://api.anthropic.com").isEmpty(),
+                "No dummy models when cache is empty");
+
+        var profiles = List.of(
+                new SapSystemProfile("dev", "DEV", "https://dev:44300", "100", "00", "ADARS", false),
+                new SapSystemProfile("qas", "QAS", "https://qas:44300", "200", "01", "ADARS", true)
+        );
+        String serialized = SapSystemProfile.serializeList(profiles);
+        var restored = SapSystemProfile.parseList(serialized);
+        check(restored.size() == 2 && "QAS (200)".equals(restored.get(1).displayLabel()), "SapSystemProfile round-trip");
+
+        // Live model discovery mocks (Anthropic / OpenAI / Gemini)
+        HttpServer mock = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String url = "http://127.0.0.1:" + mock.getAddress().getPort();
+        mock.createContext("/v1/models", ex -> respondJson(ex,
+                "{\"data\":[{\"id\":\"claude-3-5-haiku-latest\"},{\"id\":\"claude-sonnet-4-20250514\"},{\"id\":\"claude-opus-4-20250514\"}]}"));
+        mock.createContext("/models", ex -> respondJson(ex,
+                "{\"data\":[{\"id\":\"gpt-4.1-mini\"},{\"id\":\"gpt-4.1\"},{\"id\":\"o3\"},{\"id\":\"text-embedding-3-large\"}]}"));
+        mock.createContext("/v1beta/models", ex -> respondJson(ex,
+                "{\"models\":[{\"name\":\"models/gemma-4-26b-a4b-it\",\"supportedGenerationMethods\":[\"generateContent\"]},{\"name\":\"models/gemini-2.5-flash-preview-tts\",\"supportedGenerationMethods\":[\"generateContent\"]},{\"name\":\"models/gemini-2.5-flash\",\"supportedGenerationMethods\":[\"generateContent\"]},{\"name\":\"models/gemini-2.5-pro\",\"supportedGenerationMethods\":[\"generateContent\"]},{\"name\":\"models/text-embedding-004\",\"supportedGenerationMethods\":[\"embedContent\"]}]}"));
+        mock.start();
+        try {
+            ModelCatalogService svc = new ModelCatalogService();
+            var aModels = svc.fetchLiveModels(LlmProvider.ANTHROPIC, "sk-ant-test", url);
+            check(aModels.size() == 3, "Anthropic live models count: " + aModels.size());
+            var oModels = svc.fetchLiveModels(LlmProvider.OPENAI_COMPATIBLE, "sk-test", url);
+            check(oModels.size() == 3, "OpenAI should filter embedding model, got " + oModels.size());
+            check(ModelCatalogService.isNonChatModel("gemini-2.5-flash-image"), "Must filter -image models");
+            check(ModelCatalogService.isNonChatModel("gemini-2.5-flash-preview-tts"), "Must filter tts models");
+            check(!ModelCatalogService.isNonChatModel("gemini-2.5-flash"), "Must keep gemini-2.5-flash");
+            var gModels = svc.fetchLiveModels(LlmProvider.GEMINI, "AIza-test", url);
+            check(gModels.stream().noneMatch(m -> m.id().contains("tts")), "Gemini must filter TTS models");
+            check("gemini-2.5-flash".equals(gModels.get(0).id()) || "gemini-2.5-pro".equals(gModels.get(0).id()),
+                    "Gemini flagship should rank ahead of gemma, got " + gModels.get(0).id());
+            LlmConfig gAuto = new LlmConfig(LlmProvider.GEMINI, "AIza-test", url, "gemini-2.5-flash", 8, 30, true);
+            var hiRoute = ModelRouter.selectForTask(gAuto, "Hi", null, gModels);
+            check("gemini-2.5-flash".equals(hiRoute.modelId()) && hiRoute.tier() == ModelCatalogService.Tier.FAST,
+                    "Hi should route to gemini-2.5-flash FAST, got " + hiRoute);
+            ModelRouter.markModelUnavailable("gemini-2.5-flash", "HTTP 404");
+            check(!ModelRouter.isModelHealthy("gemini-2.5-flash"), "404 model should be blacklisted for session");
+            ModelRouter.clearCooldowns();
+
+            // Flagship gemini-* preferred over gemma-* even on BALANCED tasks
+            var mixedCatalog = List.of(
+                    new ModelCatalogService.ModelInfo("gemma-4-26b-a4b-it", ModelCatalogService.Tier.BALANCED),
+                    new ModelCatalogService.ModelInfo("gemini-3.1-flash-lite", ModelCatalogService.Tier.FAST)
+            );
+            var balancedPick = ModelRouter.selectForTask(gAuto, "Write a simple ABAP SELECT example from MARA", null, mixedCatalog);
+            check("gemini-3.1-flash-lite".equals(balancedPick.modelId()),
+                    "Should prefer gemini-3.1-flash-lite over gemma, got " + balancedPick.modelId());
+
+            // PermissionPolicy tests (Ask / Edit / Agent modes + destructive protection)
+            PermissionPolicy policy = new PermissionPolicy();
+            check(policy.evaluate(ChatMode.ASK, "SearchObject") == Decision.ALLOW, "Ask allows reads");
+            check(policy.evaluate(ChatMode.ASK, "ModifyClassSource") == Decision.DENY, "Ask denies edits");
+            check(policy.evaluate(ChatMode.EDIT_CONFIRM, "ModifyClassSource") == Decision.ASK_USER, "Edit asks before modify");
+            check(policy.evaluate(ChatMode.AGENT_AUTO, "ModifyClassSource") == Decision.ALLOW, "Agent auto-allows modify");
+            check(policy.evaluate(ChatMode.AGENT_AUTO, "DeleteObject") == Decision.ASK_USER, "Agent STILL asks before DeleteObject");
+            policy.allowForSession("ModifyClassSource");
+            check(policy.evaluate(ChatMode.EDIT_CONFIRM, "ModifyClassSource") == Decision.ALLOW, "Session allow works");
+            policy.allowForSession("DeleteObject");
+            check(policy.evaluate(ChatMode.EDIT_CONFIRM, "DeleteObject") == Decision.ASK_USER, "DeleteObject always asks");
+            // CallSapTool unwrap prevents bypassing permission policy in lean mode
+            Map<String, Object> wrappedDel = Map.of("name", "DeleteObject", "args", Map.of("object_uri", "/sap/bc/adt/oo/classes/zcl_x"));
+            check(policy.evaluate(ChatMode.AGENT_AUTO, "CallSapTool", wrappedDel) == Decision.ASK_USER,
+                    "CallSapTool{DeleteObject} must STILL ask in Agent mode");
+            check(policy.evaluate(ChatMode.ASK, "CallSapTool", wrappedDel) == Decision.DENY,
+                    "CallSapTool{DeleteObject} must be DENIED in Ask mode");
+            check("DeleteObject".equals(PermissionPolicy.unwrap("CallSapTool", wrappedDel).toolName()),
+                    "unwrap must reveal inner tool name");
+            System.out.println("[PASS] PermissionPolicy (Ask/Edit/Agent + destructive guard + CallSapTool unwrap)");
+
+            // Task-based Auto routing
+            LlmConfig autoCfg = new LlmConfig(LlmProvider.ANTHROPIC, "sk-ant-test", url, "claude-sonnet-4-20250514", 8, 30, true);
+            var fast = ModelRouter.selectForTask(autoCfg, "Search Z* classes in SAP", null, aModels);
+            check("claude-3-5-haiku-latest".equals(fast.modelId()) && fast.tier() == ModelCatalogService.Tier.FAST, "Search -> FAST");
+            var balanced = ModelRouter.selectForTask(autoCfg, "Update method calculate_total in ZCL_ORDER", null, aModels);
+            check("claude-sonnet-4-20250514".equals(balanced.modelId()) && balanced.tier() == ModelCatalogService.Tier.BALANCED, "Edit -> BALANCED");
+            var deep = ModelRouter.selectForTask(autoCfg, "Analyze this ST22 short dump root cause and refactor", null, aModels);
+            check("claude-opus-4-20250514".equals(deep.modelId()) && deep.tier() == ModelCatalogService.Tier.REASONING, "Dump/refactor -> REASONING");
+
+            // Sub-agent role routing
+            check(ModelRouter.selectForTask(autoCfg, "Inspect callers", "researcher", aModels).tier() == ModelCatalogService.Tier.FAST, "researcher -> FAST");
+            check(ModelRouter.selectForTask(autoCfg, "Audit security", "reviewer", aModels).tier() == ModelCatalogService.Tier.REASONING, "reviewer -> REASONING");
+            check(ModelRouter.selectForTask(autoCfg, "Verify syntax", "verifier", aModels).tier() == ModelCatalogService.Tier.BALANCED, "verifier -> BALANCED");
+
+            // Manual pin bypasses auto routing
+            LlmConfig pinned = autoCfg.withModel("claude-3-5-haiku-latest", false);
+            var manual = ModelRouter.selectForTask(pinned, "Analyze ST22 short dump root cause", null, aModels);
+            check("claude-3-5-haiku-latest".equals(manual.modelId()) && !manual.autoSelected(), "Manual pin respected");
+        } finally {
+            mock.stop(0);
+        }
+        System.out.println("[PASS] ModelCatalogService auto-detect/discovery & ModelRouter");
+    }
+
+    private static void testJson() {
+        String sample = "{\"str\":\"hello\\n\\\"world\\\"\",\"num\":42,\"flt\":3.5,\"ok\":true,\"nil\":null,\"arr\":[1,2,{\"k\":\"v\"}]}";
+        Map<String, Object> parsed = Json.parseObject(sample);
+        check("hello\n\"world\"".equals(parsed.get("str")), "JSON string unescape");
+        check(Integer.valueOf(42).equals(parsed.get("num")), "JSON int");
+        check(Double.valueOf(3.5).equals(parsed.get("flt")), "JSON float");
+        check(Boolean.TRUE.equals(parsed.get("ok")), "JSON bool");
+        check(parsed.get("nil") == null, "JSON null");
+        String roundTrip = Json.stringify(parsed);
+        check(Json.parseObject(roundTrip).equals(parsed), "JSON round-trip");
+        System.out.println("[PASS] Json parser & serializer");
+    }
+
+    private static void testLogonGuard() {
+        SapConnectionConfig cfg = new SapConnectionConfig(
+                "node", "server.js", "https://sap.test:44300", "100", "00", "DEV", "wrong",
+                true, false, true, false
+        );
+        SapLogonGuard.clearAll();
+        check(!SapLogonGuard.isPaused(cfg), "Guard initially open");
+        check(SapLogonGuard.looksLikeAuthRejection("SearchObject failed (HTTP 401 Unauthorized)"), "Detect 401");
+        SapLogonGuard.recordRejection(cfg, "HTTP 401");
+        check(SapLogonGuard.isPaused(cfg), "Guard paused after rejection");
+        SapLogonGuard.clear(cfg);
+        check(!SapLogonGuard.isPaused(cfg), "Guard cleared");
+        System.out.println("[PASS] SapLogonGuard");
+    }
+
+    private static void testLiveJavaToNodeMcpAndByokLoop() throws Exception {
+        SapConnectionConfig sapCfg = new SapConnectionConfig(
+                "node",
+                "C:\\Development\\abapkit-mcp\\dist\\src\\index.js",
+                "", "100", "00", "", "",
+                true, false, true, false
+        );
+
+        // Mock Anthropic + OpenAI + Gemini BYOK endpoints
+        AtomicInteger anthropicCalls = new AtomicInteger();
+        AtomicInteger openaiCalls = new AtomicInteger();
+        AtomicInteger geminiCalls = new AtomicInteger();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        int port = server.getAddress().getPort();
+        String baseUrl = "http://127.0.0.1:" + port;
+
+        server.createContext("/v1/messages", ex -> {
+            int n = anthropicCalls.incrementAndGet();
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (n == 1) {
+                respondJson(ex, "{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"ListSapTools\",\"input\":{\"category\":\"cds\"}}]}");
+            } else {
+                check(body.contains("CreateCDS"), "Anthropic tool result should include CreateCDS");
+                respondJson(ex, "{\"content\":[{\"type\":\"text\",\"text\":\"Anthropic OK: found CDS tools.\"}]}");
+            }
+        });
+
+        server.createContext("/chat/completions", ex -> {
+            int n = openaiCalls.incrementAndGet();
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (n == 1) {
+                respondJson(ex, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"oc_1\",\"type\":\"function\",\"function\":{\"name\":\"ListSapTools\",\"arguments\":\"{\\\"category\\\":\\\"atc\\\"}\"}}]}}]}");
+            } else {
+                check(body.contains("RunAtcCheck"), "OpenAI tool result should include RunAtcCheck");
+                respondJson(ex, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"OpenAI OK: ATC tool found.\"}}]}");
+            }
+        });
+
+        server.createContext("/v1beta/models/", ex -> {
+            check(ex.getRequestURI().getQuery() == null || !ex.getRequestURI().getQuery().contains("key="),
+                    "Gemini API key must NOT be in URL query string");
+            check("AIza-test".equals(ex.getRequestHeaders().getFirst("x-goog-api-key")),
+                    "Gemini API key must be sent in x-goog-api-key header");
+            int n = geminiCalls.incrementAndGet();
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (n == 1) {
+                respondJson(ex, "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"DescribeSapTool\",\"args\":{\"name\":\"SearchObject\"}},\"thoughtSignature\":\"sig-abc-123\"}]}}]}");
+            } else {
+                check(body.contains("sig-abc-123"), "Gemini must echo thoughtSignature back on functionCall");
+                check(body.contains("SearchObject"), "Gemini tool result should include SearchObject");
+                respondJson(ex, "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini OK: described SearchObject.\"}]}}]}");
+            }
+        });
+        server.start();
+
+        try (McpStdioClient mcp = new McpStdioClient(sapCfg)) {
+            mcp.start();
+            List<McpTool> tools = mcp.listTools();
+            check(tools.size() == 55, "Expected 55 tools in lean mode, got " + tools.size());
+            System.out.println("[PASS] Live Java -> Node MCP stdio (55 tools loaded)");
+
+            ByokLlmClient llm = new ByokLlmClient();
+            AgentOrchestrator agent = new AgentOrchestrator(llm, mcp);
+
+            String aReply = agent.ask(new LlmConfig(LlmProvider.ANTHROPIC, "sk-test", baseUrl, "claude-test", 5, 15),
+                    "List CDS tools", null);
+            check(aReply.contains("Anthropic OK"), "Anthropic multi-turn reply: " + aReply);
+            System.out.println("[PASS] BYOK Anthropic multi-turn tool-calling loop");
+
+            agent.resetHistory();
+            String oReply = agent.ask(new LlmConfig(LlmProvider.OPENAI_COMPATIBLE, "sk-test", baseUrl, "gpt-test", 5, 15),
+                    "Check helper sync", null);
+            check(oReply.contains("OpenAI OK"), "OpenAI multi-turn reply: " + oReply);
+            System.out.println("[PASS] BYOK OpenAI-compatible multi-turn tool-calling loop");
+
+            agent.resetHistory();
+            String gReply = agent.ask(new LlmConfig(LlmProvider.GEMINI, "AIza-test", baseUrl, "gemini-test", 5, 15),
+                    "Describe SearchObject", null);
+            check(gReply.contains("Gemini OK"), "Gemini multi-turn reply: " + gReply);
+            System.out.println("[PASS] BYOK Gemini multi-turn tool-calling loop");
+
+            // Test Sub-Agent filtering & end-to-end spawn -> verify -> list -> wait
+            check(!SubAgentManager.isReadOnlyTool(new McpTool("CreateClass", "", Map.of())), "CreateClass must be blocked in read-only");
+            check(!SubAgentManager.isReadOnlyTool(new McpTool("DeleteObject", "", Map.of())), "DeleteObject must be blocked in read-only");
+            check(!SubAgentManager.isReadOnlyTool(new McpTool("CallSapTool", "", Map.of())), "CallSapTool must be blocked in read-only");
+            check(!SubAgentManager.isReadOnlyTool(new McpTool("spawn_agent", "", Map.of())), "spawn_agent must be blocked in child");
+            check(SubAgentManager.isReadOnlyTool(new McpTool("SearchObject", "", Map.of())), "SearchObject allowed in read-only");
+            check(SubAgentManager.isReadOnlyTool(new McpTool("WhereUsed", "", Map.of())), "WhereUsed allowed in read-only");
+            check(SubAgentManager.isReadOnlyTool(new McpTool("CodeSearch", "", Map.of())), "CodeSearch allowed in read-only");
+
+            // Test smart per-task tool pruning (cuts token count drastically)
+            var fullSet = List.of(
+                    new McpTool("SearchObject", "", Map.of()),
+                    new McpTool("WhereUsed", "", Map.of()),
+                    new McpTool("CodeSearch", "", Map.of()),
+                    new McpTool("GetClass", "", Map.of()),
+                    new McpTool("GetClassMethod", "", Map.of()),
+                    new McpTool("CheckSyntax", "", Map.of()),
+                    new McpTool("CreateClass", "", Map.of()),
+                    new McpTool("DeleteObject", "", Map.of()),
+                    new McpTool("GetCDS", "", Map.of()),
+                    new McpTool("CreateCDS", "", Map.of()),
+                    new McpTool("GetTable", "", Map.of()),
+                    new McpTool("QueryTable", "", Map.of()),
+                    new McpTool("GetTransports", "", Map.of()),
+                    new McpTool("CreateTransport", "", Map.of()),
+                    new McpTool("ListSapTools", "", Map.of()),
+                    new McpTool("DescribeSapTool", "", Map.of()),
+                    new McpTool("CallSapTool", "", Map.of())
+            );
+            var cdsSubset = AgentOrchestrator.selectRelevantTools("Read CDS view ZI_ORDERS", null, fullSet);
+            check(cdsSubset.size() < fullSet.size(), "Smart filter must shrink tool count");
+            check(cdsSubset.stream().anyMatch(t -> "GetCDS".equals(t.name())), "CDS read should keep GetCDS");
+            check(cdsSubset.stream().noneMatch(t -> "DeleteObject".equals(t.name())), "CDS read should drop DeleteObject");
+            System.out.println("[PASS] Smart per-task tool pruning");
+
+            // Test CustomObjectScanner (Z*/Y* reference hint without false positives)
+            String sampleAbap = "CLASS zcl_main DEFINITION.\n  DATA lo TYPE REF TO zcl_helper.\n  DATA lv_x TYPE i VALUE 0. \" ZERO ZONE\n  SELECT * FROM ztbl_orders INTO TABLE @DATA(lt).\nENDCLASS.";
+            List<String> detected = CustomObjectScanner.extractCustomObjects(sampleAbap, "ZCL_MAIN", 10);
+            check(detected.contains("ZCL_HELPER"), "Should detect ZCL_HELPER");
+            check(detected.contains("ZTBL_ORDERS"), "Should detect ZTBL_ORDERS");
+            check(!detected.contains("ZCL_MAIN"), "Should exclude self class name");
+            check(!detected.contains("ZERO"), "Should ignore common word ZERO");
+            String refHint = CustomObjectScanner.buildReferenceHint("GetClass", Map.of("class_name", "ZCL_MAIN"), sampleAbap);
+            check(refHint.contains("WhereUsed") && refHint.contains("ZCL_HELPER"), "Should build reference hint");
+            System.out.println("[PASS] CustomObjectScanner Z*/Y* reference detection");
+
+            AtomicInteger subCall = new AtomicInteger();
+            HttpServer subServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            String subUrl = "http://127.0.0.1:" + subServer.getAddress().getPort();
+            subServer.createContext("/v1/messages", ex -> {
+                String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                boolean isChild = body.contains("Verification Sub-Agent");
+                if (isChild) {
+                    check(!body.contains("\"name\":\"spawn_agent\""), "Child must not get spawn_agent");
+                    check(!body.contains("\"name\":\"CreateClass\""), "Read-only child must not get CreateClass");
+                    if (!body.contains("CreateCDS")) {
+                        respondJson(ex, "{\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"ListSapTools\",\"input\":{\"category\":\"cds\"}}]}");
+                    } else {
+                        respondJson(ex, "{\"content\":[{\"type\":\"text\",\"text\":\"VERIFIER PASS: CDS tools verified.\"}]}");
+                    }
+                    return;
+                }
+                int step = subCall.incrementAndGet();
+                if (step == 1) {
+                    respondJson(ex, "{\"content\":[{\"type\":\"tool_use\",\"id\":\"m1\",\"name\":\"spawn_agent\",\"input\":{\"role\":\"verifier\",\"task\":\"Verify CDS tools\",\"readonly\":true}}]}");
+                } else if (step == 2) {
+                    respondJson(ex, "{\"content\":[{\"type\":\"tool_use\",\"id\":\"m2\",\"name\":\"wait_for_agent\",\"input\":{\"agent_id\":\"agent-1\",\"timeout_seconds\":15}}]}");
+                } else if (step == 3) {
+                    check(body.contains("VERIFIER PASS"), "Parent must receive verifier report");
+                    respondJson(ex, "{\"content\":[{\"type\":\"tool_use\",\"id\":\"m3\",\"name\":\"list_agents\",\"input\":{}}]}");
+                } else {
+                    check(body.contains("COMPLETED"), "list_agents must show COMPLETED");
+                    respondJson(ex, "{\"content\":[{\"type\":\"text\",\"text\":\"Main OK: verifier completed cleanly.\"}]}");
+                }
+            });
+            subServer.start();
+            SubAgentManager manager = new SubAgentManager(llm, mcp);
+            try {
+                AgentOrchestrator parent = new AgentOrchestrator(llm, mcp, manager);
+                String subReply = parent.ask(new LlmConfig(LlmProvider.ANTHROPIC, "sk-test", subUrl, "claude-test", 8, 15),
+                        "Spawn verifier sub-agent to check CDS tools", null);
+                check(parent.getAdvertisedTools().size() == 59, "Expected 59 tools (55 MCP + 4 sub-agent), got " + parent.getAdvertisedTools().size());
+                check(subReply.contains("Main OK"), "Sub-agent orchestration reply: " + subReply);
+                System.out.println("[PASS] Sub-agent spawn/read-only-filter/wait/list end-to-end");
+            } finally {
+                manager.shutdown();
+                subServer.stop(0);
+            }
+
+            testSncCaHistoryAndSse();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void testSncCaHistoryAndSse() throws Exception {
+        // 1. SapSystemProfile & SapConnectionConfig SNC / CA / mTLS passthrough
+        SapSystemProfile prof = new SapSystemProfile(
+                "s1", "A4H", "https://sap.example:44300", "100", "00", "DEV", true,
+                "C:\\certs\\ca.pem", "C:\\certs\\client.pem", "C:\\certs\\client.key",
+                "1", "p:CN=SAP/A4H", "8", "p:CN=DEV", "C:\\sap\\sapcrypto.dll"
+        );
+        SapSystemProfile round = SapSystemProfile.fromMap(prof.toMap());
+        check("C:\\certs\\ca.pem".equals(round.caFile()), "SapSystemProfile caFile round-trip");
+        check("p:CN=SAP/A4H".equals(round.sncPartnerName()), "SapSystemProfile sncPartnerName round-trip");
+        SapConnectionConfig cfg = new SapConnectionConfig(
+                "node", "index.js", prof.url(), prof.client(), prof.sysnr(), prof.user(), "",
+                true, prof.tlsVerify(), true, false,
+                prof.caFile(), prof.clientCertFile(), prof.clientKeyFile(),
+                prof.sncMode(), prof.sncPartnerName(), prof.sncQop(), prof.sncMyName(), prof.sncLib()
+        );
+        Map<String, String> env = cfg.toEnvironment();
+        check("C:\\certs\\ca.pem".equals(env.get("SAP_CA_FILE")), "env SAP_CA_FILE");
+        check("1".equals(env.get("SAP_SNC_MODE")), "env SAP_SNC_MODE");
+        check("p:CN=SAP/A4H".equals(env.get("SAP_SNC_PARTNERNAME")), "env SAP_SNC_PARTNERNAME");
+        check("true".equals(env.get("SAP_TLS_VERIFY")), "env SAP_TLS_VERIFY=true");
+        System.out.println("[PASS] SapSystemProfile & SapConnectionConfig SNC/CA/mTLS");
+
+        // 2. ChatHistoryStore persistence round-trip
+        java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("abapkit-hist-test-");
+        try {
+            ChatHistoryStore store = new ChatHistoryStore(tmpDir);
+            ChatHistoryStore.SessionRecord rec = new ChatHistoryStore.SessionRecord(
+                    "sess-test-1", "Test ABAP chat", 1700000000000L, "Edit",
+                    List.of(
+                            new ChatHistoryStore.StoredMessage("user", "Hello ABAP", ""),
+                            new ChatHistoryStore.StoredMessage("assistant", "Hi there!", "AbapKit AI · test")
+                    )
+            );
+            store.save(rec);
+            ChatHistoryStore.SessionRecord loaded = store.load("sess-test-1");
+            check(loaded != null && "Test ABAP chat".equals(loaded.title()), "ChatHistoryStore load title");
+            check(loaded.messages().size() == 2 && "Hi there!".equals(loaded.messages().get(1).text()), "ChatHistoryStore load messages");
+            check(store.listRecent(5).size() == 1, "ChatHistoryStore listRecent");
+            store.delete("sess-test-1");
+            check(store.listRecent(5).isEmpty(), "ChatHistoryStore delete");
+        } finally {
+            java.nio.file.Files.deleteIfExists(tmpDir);
+        }
+        System.out.println("[PASS] ChatHistoryStore persistence round-trip");
+
+        // 3. SSE streaming delta parsing for Anthropic, OpenAI, and Gemini
+        check("Hello ".equals(ByokLlmClient.extractSseDelta(LlmProvider.ANTHROPIC,
+                "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}")),
+                "Anthropic SSE delta");
+        check("world".equals(ByokLlmClient.extractSseDelta(LlmProvider.OPENAI_COMPATIBLE,
+                "{\"choices\":[{\"delta\":{\"content\":\"world\"}}]}")),
+                "OpenAI SSE delta");
+        check("!".equals(ByokLlmClient.extractSseDelta(LlmProvider.GEMINI,
+                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\"}]}}]}")),
+                "Gemini SSE delta");
+        System.out.println("[PASS] ByokLlmClient SSE delta parsing (Anthropic/OpenAI/Gemini)");
+
+        // 4. AdtProjectScanner workspace auto-discovery
+        java.nio.file.Path ws = java.nio.file.Files.createTempDirectory("abapkit-adt-ws-");
+        try {
+            java.nio.file.Path cacheProj = ws.resolve(".metadata/.plugins/org.eclipse.core.resources.semantic/.cache/A4H_100_dev_en");
+            java.nio.file.Files.createDirectories(cacheProj);
+            java.nio.file.Files.writeString(cacheProj.resolve(".destination.properties"),
+                    "id=A4H_100_dev_en\nsystemId=A4H\nsystemConfiguration=Fortun8\nserver=s4.example.com\nsystemNumber=00\nclient=100\nuser=DEVUSER\nSNCType=0\n",
+                    StandardCharsets.UTF_8);
+            List<SapSystemProfile> discovered = AdtProjectScanner.scanWorkspace(ws);
+            check(discovered.size() == 1, "AdtProjectScanner finds 1 ADT system");
+            SapSystemProfile d = discovered.get(0);
+            check("adt-A4H_100_dev_en".equals(d.id()), "ADT system id prefix");
+            check("https://s4.example.com:44300".equals(d.url()), "ADT derived HTTPS URL: " + d.url());
+            check("100".equals(d.client()) && "00".equals(d.sysnr()) && "DEVUSER".equals(d.user()), "ADT fields");
+            check(d.displayLabel().contains("A4H") && d.displayLabel().contains("ADT"), "ADT label: " + d.displayLabel());
+            // Merging skips duplicates matching host + client + user
+            SapSystemProfile existing = new SapSystemProfile("custom-1", "My A4H", "https://s4.example.com:44300", "100", "00", "devuser", true);
+            List<SapSystemProfile> merged = AdtProjectScanner.mergeWithSaved(List.of(existing), discovered);
+            check(merged.size() == 1 && "custom-1".equals(merged.get(0).id()), "mergeWithSaved deduplicates matching system");
+        } finally {
+            try (var walk = java.nio.file.Files.walk(ws)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
+        System.out.println("[PASS] AdtProjectScanner workspace auto-discovery & dedup");
+
+        // 5. MemoryStore persistence & PermissionPolicy package mismatch warning
+        java.nio.file.Path memFile = java.nio.file.Files.createTempFile("abapkit-mem-", ".json");
+        try {
+            MemoryStore mem = new MemoryStore(memFile);
+            mem.setPreferredPackage("$zewm");
+            mem.addNote("Always activate after creating includes");
+            MemoryStore.MemorySnapshot snap = mem.load();
+            check("$ZEWM".equals(snap.preferredPackage()), "MemoryStore preferredPackage uppercased");
+            check(snap.notes().size() == 1, "MemoryStore note count");
+            check(snap.toSystemPromptBlock().contains("$ZEWM"), "MemoryStore system prompt block");
+            String warn = new PermissionPolicy().formatPermissionSummary(
+                    "CreateProgram", Map.of("program_name", "ZTEST", "package", "$TMP"), snap.preferredPackage());
+            check(warn.contains("PACKAGE MISMATCH") && warn.contains("$ZEWM") && warn.contains("$TMP"),
+                    "PermissionPolicy package mismatch warning: " + warn);
+            mem.clear();
+            check(mem.load().isEmpty(), "MemoryStore clear");
+        } finally {
+            java.nio.file.Files.deleteIfExists(memFile);
+        }
+        System.out.println("[PASS] MemoryStore & package mismatch guard");
+
+        // 6. AgentOrchestrator.hasSyntaxErrors detection for self-healing auto-fix loop
+        check(AgentOrchestrator.hasSyntaxErrors("CheckSyntax: FAIL (1 error(s), 0 warning(s), 0 info)\n[E] 12:5 — Unknown field"),
+                "Detect FAIL syntax summary");
+        check(AgentOrchestrator.hasSyntaxErrors("[E] 4:1 — Statement missing period"), "Detect [E] line");
+        check(!AgentOrchestrator.hasSyntaxErrors("CheckSyntax: PASS (0 errors, 0 warnings)"), "Do not flag PASS");
+        check(!AgentOrchestrator.hasSyntaxErrors("CheckSyntax: WARN (0 error(s), 2 warning(s), 0 info)"), "Do not flag WARN-only");
+        System.out.println("[PASS] Self-healing syntax error detection");
+
+        // 7. ContextCompactor
+        List<ByokLlmClient.LlmMessage> longHist = new java.util.ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            longHist.add(ByokLlmClient.LlmMessage.user("User turn " + i + " " + "x".repeat(120)));
+            longHist.add(ByokLlmClient.LlmMessage.assistant("Assistant reply " + i, List.of()));
+        }
+        int beforeTok = ContextCompactor.estimateTokens(longHist, "sys");
+        List<ByokLlmClient.LlmMessage> compacted = ContextCompactor.compact(longHist, 4);
+        int afterTok = ContextCompactor.estimateTokens(compacted, "sys");
+        check(compacted.size() == 5 && afterTok < beforeTok, "ContextCompactor shrinks history");
+        check(compacted.get(0).text().contains("Compacted earlier conversation"), "Compacted summary header");
+        System.out.println("[PASS] ContextCompactor & token estimation");
+
+        // 8. ProjectRulesLoader (ABAPKIT.md + custom slash commands)
+        java.nio.file.Path rulesWs = java.nio.file.Files.createTempDirectory("abapkit-rules-");
+        try {
+            java.nio.file.Files.writeString(rulesWs.resolve("ABAPKIT.md"), "Always use ZCL_AK_* prefix", StandardCharsets.UTF_8);
+            java.nio.file.Path cmdDir = rulesWs.resolve(".abapkit/commands");
+            java.nio.file.Files.createDirectories(cmdDir);
+            java.nio.file.Files.writeString(cmdDir.resolve("rapcheck.md"), "Verify Clean Core RAP stack", StandardCharsets.UTF_8);
+            String rules = ProjectRulesLoader.loadRules(rulesWs);
+            check(rules.contains("ZCL_AK_*"), "ProjectRulesLoader loads ABAPKIT.md");
+            var cmds = ProjectRulesLoader.loadCustomCommands(rulesWs);
+            check("Verify Clean Core RAP stack".equals(cmds.get("rapcheck")), "ProjectRulesLoader loads custom command");
+        } finally {
+            try (var walk = java.nio.file.Files.walk(rulesWs)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
+        System.out.println("[PASS] ProjectRulesLoader (ABAPKIT.md + custom commands)");
+
+        // 9. CheckpointStore, SessionTelemetry, LocalWorkspaceTools
+        java.nio.file.Path cpDir = java.nio.file.Files.createTempDirectory("abapkit-cp-");
+        java.nio.file.Path wsDir = java.nio.file.Files.createTempDirectory("abapkit-lws-");
+        try {
+            CheckpointStore cpStore = new CheckpointStore(cpDir);
+            CheckpointStore.Checkpoint cp = cpStore.saveSnapshot("CLAS", "ZCL_DEMO", "PatchClassSource", "CLASS zcl_demo DEFINITION.\nENDCLASS.");
+            check(cpStore.load(cp.id()) != null && cpStore.formatList(5).contains("ZCL_DEMO"), "CheckpointStore save/load/format");
+
+            SessionTelemetry tel = new SessionTelemetry();
+            tel.recordTurn(500, 120, 1200);
+            tel.recordToolCall("SearchObject", false);
+            check(tel.totalTokensEst() == 620 && tel.formatSummary(500).contains("SearchObject: 1"), "SessionTelemetry tracking");
+
+            String saveRes = LocalWorkspaceTools.handleToolCall(wsDir, "LocalEditFile", Map.of("path", "src/zdemo.abap", "content", "REPORT zdemo."));
+            check(saveRes.contains("Saved local file"), "LocalEditFile saves");
+            check(LocalWorkspaceTools.handleToolCall(wsDir, "LocalReadFile", Map.of("path", "src/zdemo.abap")).contains("REPORT zdemo."), "LocalReadFile reads");
+            check(LocalWorkspaceTools.handleToolCall(wsDir, "LocalSearchText", Map.of("query", "zdemo")).contains("src/zdemo.abap:1"), "LocalSearchText finds");
+            check(LocalWorkspaceTools.handleToolCall(wsDir, "LocalReadFile", Map.of("path", "../escape.txt")).startsWith("ERROR:"), "Path traversal blocked");
+        } finally {
+            for (var d : new java.nio.file.Path[]{cpDir, wsDir}) {
+                try (var walk = java.nio.file.Files.walk(d)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                        try { java.nio.file.Files.deleteIfExists(p); } catch (IOException ignored) {}
+                    });
+                }
+            }
+        }
+        System.out.println("[PASS] CheckpointStore, SessionTelemetry, LocalWorkspaceTools");
+
+        // 10. SystemSafetyPolicy, PlanChecklistParser, HookRunner
+        java.nio.file.Path polFile = java.nio.file.Files.createTempFile("abapkit-pol-", ".json");
+        java.nio.file.Path hookWs = java.nio.file.Files.createTempDirectory("abapkit-hook-");
+        try {
+            SystemSafetyPolicy pol = new SystemSafetyPolicy(polFile);
+            SapSystemProfile prd = new SapSystemProfile("prd1", "PRD P01", "https://prd.example:44300", "100", "00", "DEV", true);
+            SapSystemProfile qas = new SapSystemProfile("qas1", "QAS Q01", "https://qas.example:44300", "100", "00", "DEV", true);
+            SapSystemProfile dev = new SapSystemProfile("dev1", "A4H DEV", "https://dev.example:44300", "100", "00", "DEV", true);
+            check(pol.clampMode(prd, ChatMode.AGENT_AUTO) == ChatMode.ASK, "PRD clamped to ASK");
+            check(pol.clampMode(qas, ChatMode.EDIT_CONFIRM) == ChatMode.ASK, "QAS clamped to ASK");
+            check(pol.clampMode(dev, ChatMode.AGENT_AUTO) == ChatMode.AGENT_AUTO, "DEV allows AGENT");
+
+            var items = PlanChecklistParser.extractItems("1. **Create CDS**\n2. Create BDEF\n- [x] Done step\n- [/] Active step", 10);
+            check(items.size() == 4 && items.get(2).done() && items.get(3).inProgress(), "PlanChecklistParser parses numbered + checkbox items");
+
+            java.nio.file.Path hookDir = hookWs.resolve(".abapkit");
+            java.nio.file.Files.createDirectories(hookDir);
+            java.nio.file.Files.writeString(hookDir.resolve("hooks.json"), "{\"preActivate\":\"echo HOOK_OK\"}", StandardCharsets.UTF_8);
+            String hookOut = HookRunner.runHook(hookWs, "preActivate", "ActivateObjects");
+            check(hookOut.contains("exit=0") && hookOut.contains("HOOK_OK"), "HookRunner executes preActivate: " + hookOut);
+        } finally {
+            java.nio.file.Files.deleteIfExists(polFile);
+            try (var walk = java.nio.file.Files.walk(hookWs)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
+        System.out.println("[PASS] SystemSafetyPolicy, PlanChecklistParser, HookRunner");
+    }
+
+    private static void respondJson(com.sun.net.httpserver.HttpExchange ex, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().add("Content-Type", "application/json");
+        ex.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError("Assertion failed: " + msg);
+        }
+    }
+}

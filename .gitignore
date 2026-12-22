@@ -1,0 +1,9 @@
+bin/
+build_classes/
+out_test/
+dist/
+target/
+*.log
+.settings/
+.classpath
+.project
