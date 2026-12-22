@@ -49,3 +49,6 @@ java -cp $out CoreSelfTest
 - **Shortcuts:** never bind `Ctrl+Shift+A` (ADT Open Object) or `Ctrl+Shift+E` (Eclipse Switch Editor). Use `Ctrl+Alt+K` / `Ctrl+Alt+X`.
 - **Zero secrets:** never write API keys or SAP passwords into code, configs, or READMEs.
 - **Keep core zero-dependency:** never import `org.eclipse.*` inside `com.abapkit.core`.
+- **Agent prompt & UI updates:** `AgentOrchestrator.java` uses `ACT BY DEFAULT` + strict syntax-first per-object lifecycle; `ChatView.java` switches `Send` to an outlined `Running…` pill with a live elapsed timer.
+- **Locked JAR on Windows:** close Eclipse before copying `dist\com.abapkit.eclipse.ai_1.0.0.jar` over `<eclipse>\dropins\com.abapkit.eclipse.ai_1.0.0.jar`.
+- See `AGENTS.md` for cross-agent memory and companion repositories.

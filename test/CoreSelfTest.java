@@ -427,7 +427,7 @@ public final class CoreSelfTest {
             java.nio.file.Path cacheProj = ws.resolve(".metadata/.plugins/org.eclipse.core.resources.semantic/.cache/A4H_100_dev_en");
             java.nio.file.Files.createDirectories(cacheProj);
             java.nio.file.Files.writeString(cacheProj.resolve(".destination.properties"),
-                    "id=A4H_100_dev_en\nsystemId=A4H\nsystemConfiguration=Fortun8\nserver=s4.example.com\nsystemNumber=00\nclient=100\nuser=DEVUSER\nSNCType=0\n",
+                    "id=A4H_100_dev_en\nsystemId=A4H\nsystemConfiguration=DemoSys\nserver=s4.example.com\nsystemNumber=00\nclient=100\nuser=DEVUSER\nSNCType=0\n",
                     StandardCharsets.UTF_8);
             List<SapSystemProfile> discovered = AdtProjectScanner.scanWorkspace(ws);
             check(discovered.size() == 1, "AdtProjectScanner finds 1 ADT system");
