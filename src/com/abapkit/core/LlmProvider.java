@@ -1,7 +1,7 @@
 package com.abapkit.core;
 
 public enum LlmProvider {
-    ANTHROPIC("Anthropic Claude", "https://api.anthropic.com", "claude-sonnet-4-20250514"),
+    ANTHROPIC("Anthropic Claude", "https://api.anthropic.com", "claude-sonnet-5-6"),
     OPENAI_COMPATIBLE("OpenAI / Compatible (LiteLLM, Ollama, etc.)", "https://api.openai.com/v1", "gpt-4.1"),
     GEMINI("Google Gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro");
 

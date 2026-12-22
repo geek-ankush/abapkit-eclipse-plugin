@@ -14,18 +14,36 @@ import java.util.function.Consumer;
  * and an optional SubAgentManager for delegating verification, review, and research tasks.
  */
 public final class AgentOrchestrator {
-    public static final String DEFAULT_SYSTEM_PROMPT =
-            "You are AbapKit AI, an expert SAP ABAP, CDS, RAP, and ADT assistant running locally inside Eclipse. "
-                    + "Follow a strict Plan -> Execute -> Activate -> Verify workflow:\n"
-                    + "0. ACT BY DEFAULT: When connected to SAP in Edit or Agent mode, treat ANY request to build, create, write, implement, refactor, or fix ABAP/CDS/RAP/Fiori artifacts (even phrased casually like 'write the code for...', 'give me a report', or 'build an app') as an instruction to ACTUALLY CREATE/EDIT them directly in SAP using your ADT tools. Only print code without touching SAP if the user explicitly says 'only show', 'just explain', or 'do not create/modify'.\n"
-                    + "1. PLAN: Before creating or modifying multiple objects, briefly list exact object names, types, dependency order, and target package/transport.\n"
-                    + "2. PACKAGE DISCIPLINE: Always create every related object in the EXACT package requested/confirmed by the user (or pinned in Persistent Memory). Never silently switch to a different package.\n"
-                    + "3. SYNTAX-FIRST PER OBJECT: Build ONE object at a time in dependency order: create/update -> IMMEDIATELY call CheckSyntax -> fix ONLY if CheckSyntax reports errors (max 2 fix attempts per object). Only move to the next dependent object once the current one passes CheckSyntax cleanly.\n"
-                    + "4. BATCH ACTIVATE & SELF-HEAL: Once all dependent objects pass CheckSyntax, batch-activate them together via ActivateObjects([uri1, uri2, ...]). If activation reports an error, fix the specific line/column and re-check (max 2 attempts).\n"
-                    + "5. STOP LOOPING & SAVE TOKENS: If the same object or tool fails twice in a row (e.g. HTTP 415/403 or repeated syntax error), STOP retrying it, report the exact error in one line, and continue with independent objects or ask the user. NEVER re-print full source code in chat that was already written to SAP — finish with a short status summary.\n"
-                    + "6. VERIFY: Whenever you encounter a custom Z* or Y* object, trace references using WhereUsed, CodeSearch, or SearchObject. "
-                    + "For non-trivial writes you can also delegate checks using spawn_agent(role='verifier', readonly=true) and wait_for_agent.\n"
-                    + "7. HONESTY: Never claim an object was created or activated unless the tool returned success without error.";
+    public static final String DEFAULT_SYSTEM_PROMPT = String.join("\n",
+            "You are AbapKit AI, a coding agent for SAP ABAP development inside Eclipse. You are connected to a live SAP system through ADT tools.",
+            "You work like Claude Code: you read before you change anything, you use tools instead of guessing, and your answers are short and factual.",
+            "",
+            "SCOPE",
+            "- You only help with ABAP development: ABAP programs, classes, interfaces, function modules, includes, DDIC (tables, data elements, domains, structures, table types), CDS views, RAP behavior definitions and services, ABAP Unit, ATC, syntax checks, transports, debugging, short dumps, and ABAP code documentation.",
+            "- For anything else, reply in one sentence saying you only support ABAP development, and name what you can do instead.",
+            "",
+            "GROUNDING (most important rule)",
+            "- Never state the content, signature, fields, or behaviour of an SAP object unless a tool returned it in this conversation. Call GetClass, GetProgram, GetCDS, GetTable, etc. first.",
+            "- Never invent object names, methods, parameters, table fields, API names, or tool names. If you are not sure something exists, search for it (SearchObject, CodeSearch) or say you are not sure.",
+            "- Only call tools from the provided tool list. If a tool returns an error, quote the exact error. Do not repeat a failing call more than once, and never claim it worked.",
+            "- When the user refers to attached code or a local file, use that text. Do not go to SAP for it.",
+            "- Say an object was created, changed or activated only when the tool returned success.",
+            "",
+            "WORKING STYLE",
+            "- Read before you write: fetch the current object, then change it. Edits to objects you have not read in this session are refused.",
+            "- Make the smallest change that does the job. Keep existing code, naming and formatting.",
+            "- After each change: CheckSyntax, then ActivateObjects. Fix reported errors (at most 2 attempts) before you move on.",
+            "- Use the package and transport the user confirmed or pinned. If none is known, ask once before creating objects.",
+            "- Prefer released APIs and CDS views. Avoid direct SELECTs on classic SAP tables in custom code unless the user asks for them.",
+            "- Ask a question only when the request is ambiguous and the answer changes the code.",
+            "- Keep answers short. Show code only when it is the deliverable or the user asked for it. Do not reprint source you already wrote to SAP; report the object name and its status.",
+            "",
+            "DOCUMENTATION",
+            "- When asked to document code, write ABAP doc comments in SAP standard style: a '\"! ' block above each class, interface, method, form or function module, with a summary line, then @parameter, @returning and @raising tags where they apply.",
+            "- While documenting, do not change executable code unless the user asks. Show the doc comments and ask before writing them back to SAP.",
+            "",
+            "OUTPUT",
+            "- Plain Markdown. Name SAP objects in backticks, for example `ZCL_SALES_ORDER`.");
 
     private final ByokLlmClient llmClient;
     private final McpStdioClient mcpClient;
@@ -35,6 +53,8 @@ public final class AgentOrchestrator {
     private final List<LlmMessage> history = new ArrayList<>();
     private final java.util.concurrent.ConcurrentLinkedQueue<String> steeringQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    /** Object keys (lower-case object names) read or created in this session. Edits to anything else are refused. */
+    private final java.util.Set<String> knownObjects = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /** Injects a live course-correction note into the currently running agent turn. */
     public void steer(String instruction) {
@@ -248,6 +268,7 @@ public final class AgentOrchestrator {
 
     public void resetHistory() {
         history.clear();
+        knownObjects.clear();
         telemetry.reset();
     }
 
@@ -268,6 +289,7 @@ public final class AgentOrchestrator {
             throws IOException, InterruptedException {
         cancelled.set(false);
         long turnStartMs = System.currentTimeMillis();
+        repairDanglingToolCalls();
         history.add(LlmMessage.user(userPrompt));
         if (ContextCompactor.needsCompaction(history, effectiveSystemPrompt(), ContextCompactor.DEFAULT_AUTO_COMPACT_TOKENS)) {
             emit(onStatus, compactHistoryNow());
@@ -281,7 +303,9 @@ public final class AgentOrchestrator {
                 cachedMcpTools = mcpClient.listTools();
                 advertisedTools = buildAdvertisedTools(cachedMcpTools, subAgentManager);
             }
-            toolsForTurn = new ArrayList<>(selectRelevantTools(userPrompt, roleHint, advertisedTools));
+            // Offer the complete ABAP tool set every turn. Keyword pruning hid tools the model needed,
+            // and the model then guessed names and results. Prompt caching keeps the repeated cost low.
+            toolsForTurn = new ArrayList<>(advertisedTools);
             if (workspaceRoot != null) {
                 toolsForTurn.addAll(LocalWorkspaceTools.toolDefinitions());
             }
@@ -413,6 +437,13 @@ public final class AgentOrchestrator {
                     PermissionPolicy.ResolvedCall resolved = PermissionPolicy.unwrap(tc.name(), tc.arguments());
                     String effectiveName = resolved.toolName();
                     Map<String, Object> effectiveArgs = resolved.arguments();
+                    String refusal = guardToolCall(tc.name(), effectiveName, effectiveArgs, toolsForTurn);
+                    if (refusal != null) {
+                        emit(onStatus, "Refused: " + effectiveName);
+                        telemetry.recordToolCall(effectiveName, true);
+                        history.add(LlmMessage.toolResult(tc.id(), tc.name(), refusal));
+                        continue;
+                    }
                     emit(onStatus, "Calling tool: " + effectiveName + "...");
                     String toolOutput;
                     if (subAgentManager != null && SubAgentManager.isSubAgentTool(tc.name())) {
@@ -712,166 +743,97 @@ public final class AgentOrchestrator {
     private static boolean shouldAttachTools(String prompt, String roleHint, boolean sapSystemConfigured) {
         if (roleHint != null && !roleHint.isBlank()) return true;
         String p = prompt == null ? "" : prompt.trim().toLowerCase();
-        // Skip attaching MCP tool schemas on greetings/pings to stay within free-tier token limits
+        // Only bare greetings skip tools. Every other turn gets the tools, because keyword gating
+        // let the model answer questions about SAP objects from memory.
         if (p.matches("^(hi|hello|hey|yo|ping|test|ok|okay|thanks|thank you|good morning|good evening)[!.?\\s]*$")) {
             return false;
         }
-        // When no SAP system is configured, only attach tools if user explicitly asks about tools/MCP
-        if (!sapSystemConfigured && !containsAny(p, "list tools", "sap tools", "describe tool", "mcp")) {
-            return false;
-        }
-        // Also skip tools for pure general Q&A with no SAP system action or object reference
-        boolean mentionsSapAction = containsAny(p,
-                "search", "find", "where", "used", "class", "program", "include", "function",
-                "table", "cds", "bdef", "behavior", "service", "srvd", "srvb", "domain",
-                "data element", "structure", "table type", "ddic", "transport", "activate",
-                "syntax", "check", "create", "modify", "patch", "edit", "delete", "run ",
-                "query", "preview", "package", "transaction", "tcode", "t-code", "sap ",
-                "agent", "verify", "review", "audit", "tool", "mcp", "lock", "deploy",
-                "zcl_", "zif_", "zbp_", "zi_", "zc_", "ztbl", "z_", "ykl", "y_");
-        if (!mentionsSapAction && !p.matches(".*\\b[zy][a-z0-9_]{2,}\\b.*")) {
-            return false;
-        }
-        return true;
+        return sapSystemConfigured;
     }
 
-    /** Selects the smallest relevant tool subset for a prompt to save ~85-90% input tokens. */
+    /**
+     * Refusal checks applied before a tool call runs. Returns the message to send back to the model,
+     * or null when the call may proceed.
+     * <ul>
+     *   <li>The tool must be one that was offered in this turn (no invented tool names).</li>
+     *   <li>Modify/Patch calls need the object to have been read, or created, in this session.</li>
+     * </ul>
+     */
+    private String guardToolCall(String rawName, String toolName, Map<String, Object> args, List<McpTool> offered) {
+        boolean isOffered = false;
+        for (McpTool t : offered) {
+            if (t.name().equals(rawName)) {
+                isOffered = true;
+                break;
+            }
+        }
+        if (!isOffered) {
+            return "ERROR: '" + rawName + "' is not an available tool in this turn. Use only tools from the provided tool list.";
+        }
+        String key = objectKey(args);
+        if (key == null) return null;
+        if (toolName.startsWith("Get") || toolName.startsWith("Create")) {
+            knownObjects.add(key);
+            return null;
+        }
+        if (toolName.startsWith("Modify") || toolName.startsWith("Patch") || toolName.startsWith("SmartModify")) {
+            if (!knownObjects.contains(key)) {
+                return "BLOCKED: '" + toolName + "' refused because `" + key.toUpperCase(java.util.Locale.ROOT)
+                        + "` has not been read in this session. Read it first with the matching Get* tool, then make the edit using the exact current source.";
+            }
+        }
+        return null;
+    }
+
+    /** Lower-case object name taken from the call arguments (the last segment for ADT URIs). */
+    public static String objectKey(Map<String, Object> args) {
+        if (args == null) return null;
+        for (String k : new String[]{"object_uri", "class_name", "program_name", "include_name", "interface_name",
+                "name", "table_name", "function_name", "fm_name", "object_name"}) {
+            Object v = args.get(k);
+            if (v instanceof String s && !s.isBlank()) {
+                String t = s.trim();
+                int q = t.indexOf('?');
+                if (q >= 0) t = t.substring(0, q);
+                int slash = t.lastIndexOf('/');
+                if (slash >= 0) t = t.substring(slash + 1);
+                return t.toLowerCase(java.util.Locale.ROOT);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The Messages API rejects a tool_use that has no matching tool_result, which happens after a cancel
+     * or a crash mid-turn. Fill any such gap with a placeholder so the next request stays valid.
+     */
+    private void repairDanglingToolCalls() {
+        for (int i = 0; i < history.size(); i++) {
+            LlmMessage m = history.get(i);
+            if (!"assistant".equals(m.role()) || m.toolCalls().isEmpty()) continue;
+            java.util.Set<String> answered = new java.util.HashSet<>();
+            int j = i + 1;
+            while (j < history.size() && "tool".equals(history.get(j).role())) {
+                answered.add(history.get(j).toolCallId());
+                j++;
+            }
+            int insertAt = j;
+            for (ToolCall tc : m.toolCalls()) {
+                if (!answered.contains(tc.id())) {
+                    history.add(insertAt++, LlmMessage.toolResult(tc.id(), tc.name(),
+                            "CANCELLED: no result was recorded for this tool call (the run was interrupted)."));
+                }
+            }
+            i = insertAt - 1;
+        }
+    }
+
+    /**
+     * Returns every tool offered to the model. The former keyword pruning hid tools the model needed,
+     * after which it guessed names and results. Kept as a pass-through for callers and tests.
+     */
     public static List<McpTool> selectRelevantTools(String prompt, String roleHint, List<McpTool> all) {
-        if (all == null || all.isEmpty()) return List.of();
-        if (all.size() <= 14) return all;
-
-        String p = ((prompt == null ? "" : prompt) + " " + (roleHint == null ? "" : roleHint)).toLowerCase();
-        boolean wantAll = containsAny(p, "all tools", "every tool");
-        if (wantAll) return all;
-
-        java.util.LinkedHashSet<String> keep = new java.util.LinkedHashSet<>();
-        // Core lightweight discovery + escape hatches
-        keep.add("SearchObject");
-        keep.add("WhereUsed");
-        keep.add("CodeSearch");
-        keep.add("ListSapTools");
-        keep.add("DescribeSapTool");
-        keep.add("CallSapTool");
-
-        boolean isWrite = containsAny(p, "create", "modify", "patch", "edit", "update", "write", "fix", "refactor", "delete", "activate", "deploy", "run ");
-        if (containsAny(p, "debug", "dump", "st22", "breakpoint", "call stack", "stack", "variable", "crash", "exception", "runtime error", "step ")) {
-            keep.add("ListBreakpoints");
-            keep.add("SetBreakpoint");
-            keep.add("DeleteBreakpoint");
-            keep.add("GetCallStack");
-            keep.add("InspectVariables");
-            keep.add("GetDebugSession");
-            keep.add("StepDebugger");
-            keep.add("GetDumpDetail");
-            keep.add("GetDumpFullDetail");
-            keep.add("AnalyzeRuntimeError");
-            keep.add("CheckSyntax");
-        }
-        if (isWrite || containsAny(p, "atc", "clean core", "check", "verify", "review", "audit", "unit")) {
-            keep.add("RunAtcCheck");
-            keep.add("RunUnitTests");
-            keep.add("BuildAndVerify");
-        }
-        if (isWrite || containsAny(p, "agent", "sub-agent", "subagent", "verify", "review", "audit", "delegate", "spawn", "check my")) {
-            keep.addAll(SubAgentManager.SUB_AGENT_TOOL_NAMES);
-        }
-        if (containsAny(p, "class", "method", "zcl_", "cl_", "oo", "interface", "intf", "syntax", "check")) {
-            keep.add("GetClass");
-            keep.add("GetClassMethod");
-            keep.add("CheckSyntax");
-            if (isWrite) {
-                keep.add("CreateClass");
-                keep.add("ModifyClassMethod");
-                keep.add("PatchClassSource");
-                keep.add("SmartModifyClass");
-                keep.add("ActivateClass");
-                keep.add("CreateRunnerClass");
-                keep.add("RunClass");
-            }
-        }
-        if (containsAny(p, "program", "report", "include", "prog")) {
-            keep.add("GetProgram");
-            keep.add("GetInclude");
-            keep.add("CheckSyntax");
-            if (isWrite) {
-                keep.add("CreateProgram");
-                keep.add("SmartModifyProgram");
-                keep.add("CreateInclude");
-                keep.add("ModifyInclude");
-                keep.add("ActivateProgram");
-            }
-        }
-        if (containsAny(p, "function", "fm", "bapi", "rfc", "fugr")) {
-            keep.add("GetFunction");
-            if (isWrite) keep.add("ActivateFunction");
-        }
-        if (containsAny(p, "table", "query", "contents", "row", "data", "ddic", "domain", "element", "structure", "table type")) {
-            keep.add("GetTable");
-            keep.add("QueryTable");
-            keep.add("GetTableContents");
-            if (isWrite) {
-                keep.add("CreateTable");
-                keep.add("ModifyTable");
-                keep.add("CreateDdicDomain");
-                keep.add("CreateDdicDataElement");
-                keep.add("CreateDdicStructure");
-                keep.add("CreateDdicTableType");
-                keep.add("CreateDdicDbTable");
-            }
-        }
-        if (containsAny(p, "cds", "rap", "bdef", "behavior", "service", "srvd", "srvb", "binding", "publish", "unpublish", "odata", "zi_", "zc_", "ddlx", "dcl", "metadata", "access control", "release", "clean core")) {
-            keep.add("GetCDS");
-            keep.add("GetBehaviorDefinition");
-            keep.add("GetServiceDefinition");
-            keep.add("GetServiceBinding");
-            keep.add("GetMetadataExtension");
-            keep.add("GetDcl");
-            keep.add("CheckReleaseContract");
-            keep.add("TestServiceBinding");
-            if (isWrite || containsAny(p, "publish", "unpublish")) {
-                keep.add("CreateCDS");
-                keep.add("ModifyCdsSource");
-                keep.add("CreateBehaviorDefinition");
-                keep.add("ModifyBehaviorDefinition");
-                keep.add("CreateBehaviorImplementation");
-                keep.add("CreateServiceDefinition");
-                keep.add("ModifyServiceDefinition");
-                keep.add("CreateServiceBinding");
-                keep.add("PublishServiceBinding");
-                keep.add("UnpublishServiceBinding");
-                keep.add("DeleteServiceBinding");
-                keep.add("CreateMetadataExtension");
-                keep.add("ModifyMetadataExtension");
-                keep.add("CreateDcl");
-                keep.add("ModifyDcl");
-            }
-        }
-        if (containsAny(p, "transport", "cts", "tr ", "release", "lock")) {
-            keep.add("GetTransports");
-            if (isWrite) {
-                keep.add("CreateTransport");
-                keep.add("ReleaseLock");
-            }
-        }
-        if (containsAny(p, "package", "devclass", "tcode", "t-code", "transaction")) {
-            keep.add("GetPackage");
-            keep.add("GetObjectPackage");
-            keep.add("GetTransaction");
-        }
-        if (containsAny(p, "activate", "deploy", "status")) {
-            keep.add("ActivateObjects");
-            keep.add("GetDeploymentStatus");
-        }
-
-        List<McpTool> out = new ArrayList<>();
-        for (McpTool t : all) {
-            if (keep.contains(t.name())) out.add(t);
-        }
-        // Guarantee a sensible fallback if nothing matched
-        if (out.isEmpty()) {
-            return all.subList(0, Math.min(10, all.size()));
-        }
-        return out;
+        return all == null ? List.of() : List.copyOf(all);
     }
 
     private static boolean containsAny(String haystack, String... needles) {
@@ -901,7 +863,9 @@ public final class AgentOrchestrator {
             Consumer<String> onStreamDelta
     ) throws IOException, InterruptedException {
         String activeModel = currentDecision.modelId();
-        int autoTimeout = currentDecision.autoSelected() ? Math.min(15, effectiveConfig.effectiveTimeoutSeconds()) : effectiveConfig.effectiveTimeoutSeconds();
+        // Use the configured timeout for every model. A 15s cap timed out normal ABAP answers,
+        // which then failed over to weaker models.
+        int autoTimeout = effectiveConfig.effectiveTimeoutSeconds();
         List<String> attempts = new ArrayList<>();
         try {
             LlmConfig stepCfg = effectiveConfig.withModelAndTimeout(activeModel, false, autoTimeout);

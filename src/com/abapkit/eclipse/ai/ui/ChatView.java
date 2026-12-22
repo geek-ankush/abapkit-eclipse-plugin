@@ -1160,6 +1160,7 @@ public class ChatView extends ViewPart {
                                 + "/explain [notes] — explain attached code/files\n"
                                 + "/fix [notes] — find bugs and propose a corrected version\n"
                                 + "/review [notes] — audit Clean ABAP, performance & security\n"
+                                + "/doc [obj] — write ABAP doc comments and a summary for an object or attached code\n"
                                 + "/whereused <ZOBJ> — trace references for a Z*/Y* object\n"
                                 + "/verify [notes] — spawn a read-only verifier sub-agent\n"
                                 + "/agents — toggle Sub-Agents panel\n"
@@ -1303,6 +1304,14 @@ public class ChatView extends ViewPart {
             case "/explain" -> { sendActualPrompt("Explain this ABAP code clearly, including side effects and SAP tables/APIs touched. " + rest); return true; }
             case "/fix" -> { sendActualPrompt("Find bugs or syntax issues in this ABAP code and provide a clean corrected version. " + rest); return true; }
             case "/review" -> { sendActualPrompt("Review this ABAP code for performance, Clean ABAP style, security, and exception handling. " + rest); return true; }
+            case "/doc" -> {
+                String target = rest.isEmpty() ? "the attached code or the active/recent object" : rest;
+                sendActualPrompt("Document " + target + " for ABAP developers. Read the object first with the matching Get* tool (GetClass, GetProgram, GetCDS, GetFunction, GetTable, ...), "
+                        + "or use the attached code. Then answer with: (1) a short purpose summary; (2) ABAP doc comment blocks (lines starting with '\"! ') for the class, program or interface and for each public method, form or function module, "
+                        + "with @parameter, @returning and @raising tags where they apply; (3) the SAP tables, CDS views and APIs it uses. "
+                        + "Do not change executable code. Show the doc comments and ask before writing them back to SAP.");
+                return true;
+            }
             case "/whereused" -> {
                 String obj = rest.isEmpty() ? "the custom Z* object" : rest;
                 sendActualPrompt("Search the SAP system for all references to " + obj + " using WhereUsed and CodeSearch.");
