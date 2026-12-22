@@ -133,14 +133,9 @@ public final class ModelRouter {
             return new TierDecision(Tier.REASONING, "complex reasoning / deep analysis");
         }
 
-        // Fast lookups, lists, searches, quick checks
-        if (len < 160 && containsAny(p, "search ", "find ", "list ", "where used", "whereused",
-                "show ", "describe ", "preview ", "query ", "get table", "what is", "ping",
-                "hello", "status", "count", "check syntax")) {
-            return new TierDecision(Tier.FAST, "quick lookup / search");
-        }
-
-        return new TierDecision(Tier.BALANCED, "general ABAP coding task");
+        // Lookups, searches and ABAP coding stay on the balanced tier. The FAST tier (e.g. Haiku)
+        // was routing ordinary requests to the weakest model, which then guessed object contents.
+        return new TierDecision(Tier.BALANCED, "ABAP task");
     }
 
     private static String pickModelForTier(List<ModelInfo> catalog, Tier target, String fallback) {

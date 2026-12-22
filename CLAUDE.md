@@ -2,6 +2,12 @@
 
 Eclipse OSGi **BYOK AI Chat Sidebar** plugin (Java 21, zero-dependency core + pure SWT UI) integrating with the local `abapkit-mcp` stdio MCP server.
 
+## Git Workflow (always)
+
+- Remote: `origin` = `https://github.com/geek-ankush/abapkit-eclipse-plugin.git`, branch `main`.
+- After every change that is verified (the `CoreSelfTest` run passes, or the UI change is checked as far as possible), commit and **push to `origin main`**. Do not leave finished work only in the working tree.
+- Never commit secrets (`.env`, credentials, SAP hostnames or passwords).
+
 ## Quick Commands (Windows PowerShell)
 
 No Maven, Gradle, or JUnit is required locally.

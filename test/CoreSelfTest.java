@@ -54,7 +54,9 @@ public final class CoreSelfTest {
         check(ModelCatalogService.detectFromApiKey("custom-token") == null, "Unknown key returns null");
 
         // Tier classification
-        check(ModelCatalogService.classifyTier("claude-3-5-haiku-latest") == ModelCatalogService.Tier.FAST, "haiku = FAST");
+        check(ModelCatalogService.classifyTier("claude-haiku-5-5") == ModelCatalogService.Tier.FAST, "haiku = FAST");
+        check(ModelCatalogService.classifyTier("claude-sonnet-5-6") == ModelCatalogService.Tier.BALANCED, "sonnet 5 = BALANCED");
+        check(ModelCatalogService.classifyTier("claude-opus-5-6") == ModelCatalogService.Tier.REASONING, "opus 5 = REASONING");
         check(ModelCatalogService.classifyTier("gpt-4.1-mini") == ModelCatalogService.Tier.FAST, "mini = FAST");
         check(ModelCatalogService.classifyTier("claude-sonnet-4-20250514") == ModelCatalogService.Tier.BALANCED, "sonnet = BALANCED");
         check(ModelCatalogService.classifyTier("claude-opus-4-20250514") == ModelCatalogService.Tier.REASONING, "opus = REASONING");
@@ -77,7 +79,7 @@ public final class CoreSelfTest {
         HttpServer mock = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         String url = "http://127.0.0.1:" + mock.getAddress().getPort();
         mock.createContext("/v1/models", ex -> respondJson(ex,
-                "{\"data\":[{\"id\":\"claude-3-5-haiku-latest\"},{\"id\":\"claude-sonnet-4-20250514\"},{\"id\":\"claude-opus-4-20250514\"}]}"));
+                "{\"data\":[{\"id\":\"claude-haiku-5-5\"},{\"id\":\"claude-sonnet-5-6\"},{\"id\":\"claude-opus-5-6\"}]}"));
         mock.createContext("/models", ex -> respondJson(ex,
                 "{\"data\":[{\"id\":\"gpt-4.1-mini\"},{\"id\":\"gpt-4.1\"},{\"id\":\"o3\"},{\"id\":\"text-embedding-3-large\"}]}"));
         mock.createContext("/v1beta/models", ex -> respondJson(ex,
@@ -135,13 +137,15 @@ public final class CoreSelfTest {
             System.out.println("[PASS] PermissionPolicy (Ask/Edit/Agent + destructive guard + CallSapTool unwrap)");
 
             // Task-based Auto routing
-            LlmConfig autoCfg = new LlmConfig(LlmProvider.ANTHROPIC, "sk-ant-test", url, "claude-sonnet-4-20250514", 8, 30, true);
+            LlmConfig autoCfg = new LlmConfig(LlmProvider.ANTHROPIC, "sk-ant-test", url, "claude-sonnet-5-6", 8, 30, true);
             var fast = ModelRouter.selectForTask(autoCfg, "Search Z* classes in SAP", null, aModels);
-            check("claude-3-5-haiku-latest".equals(fast.modelId()) && fast.tier() == ModelCatalogService.Tier.FAST, "Search -> FAST");
+            check("claude-sonnet-5-6".equals(fast.modelId()) && fast.tier() == ModelCatalogService.Tier.BALANCED, "Search -> BALANCED (never Haiku)");
             var balanced = ModelRouter.selectForTask(autoCfg, "Update method calculate_total in ZCL_ORDER", null, aModels);
-            check("claude-sonnet-4-20250514".equals(balanced.modelId()) && balanced.tier() == ModelCatalogService.Tier.BALANCED, "Edit -> BALANCED");
+            check("claude-sonnet-5-6".equals(balanced.modelId()) && balanced.tier() == ModelCatalogService.Tier.BALANCED, "Edit -> BALANCED");
             var deep = ModelRouter.selectForTask(autoCfg, "Analyze this ST22 short dump root cause and refactor", null, aModels);
-            check("claude-opus-4-20250514".equals(deep.modelId()) && deep.tier() == ModelCatalogService.Tier.REASONING, "Dump/refactor -> REASONING");
+            check("claude-opus-5-6".equals(deep.modelId()) && deep.tier() == ModelCatalogService.Tier.REASONING, "Dump/refactor -> REASONING");
+            var hiRouteAnthropic = ModelRouter.selectForTask(autoCfg, "hi", null, aModels);
+            check(hiRouteAnthropic.tier() == ModelCatalogService.Tier.FAST, "Greeting -> FAST");
 
             // Sub-agent role routing
             check(ModelRouter.selectForTask(autoCfg, "Inspect callers", "researcher", aModels).tier() == ModelCatalogService.Tier.FAST, "researcher -> FAST");
@@ -149,9 +153,9 @@ public final class CoreSelfTest {
             check(ModelRouter.selectForTask(autoCfg, "Verify syntax", "verifier", aModels).tier() == ModelCatalogService.Tier.BALANCED, "verifier -> BALANCED");
 
             // Manual pin bypasses auto routing
-            LlmConfig pinned = autoCfg.withModel("claude-3-5-haiku-latest", false);
+            LlmConfig pinned = autoCfg.withModel("claude-haiku-5-5", false);
             var manual = ModelRouter.selectForTask(pinned, "Analyze ST22 short dump root cause", null, aModels);
-            check("claude-3-5-haiku-latest".equals(manual.modelId()) && !manual.autoSelected(), "Manual pin respected");
+            check("claude-haiku-5-5".equals(manual.modelId()) && !manual.autoSelected(), "Manual pin respected");
         } finally {
             mock.stop(0);
         }
@@ -189,7 +193,8 @@ public final class CoreSelfTest {
     private static void testLiveJavaToNodeMcpAndByokLoop() throws Exception {
         SapConnectionConfig sapCfg = new SapConnectionConfig(
                 "node",
-                "C:\\Development\\abapkit-mcp\\dist\\src\\index.js",
+                // Set ABAPKIT_MCP_INDEX to the built abapkit-mcp entry point (dist/src/index.js).
+                System.getenv().getOrDefault("ABAPKIT_MCP_INDEX", "C:\\Development\\abapkit-mcp\\dist\\src\\index.js"),
                 "", "100", "00", "", "",
                 true, false, true, false
         );
@@ -298,10 +303,31 @@ public final class CoreSelfTest {
                     new McpTool("CallSapTool", "", Map.of())
             );
             var cdsSubset = AgentOrchestrator.selectRelevantTools("Read CDS view ZI_ORDERS", null, fullSet);
-            check(cdsSubset.size() < fullSet.size(), "Smart filter must shrink tool count");
-            check(cdsSubset.stream().anyMatch(t -> "GetCDS".equals(t.name())), "CDS read should keep GetCDS");
-            check(cdsSubset.stream().noneMatch(t -> "DeleteObject".equals(t.name())), "CDS read should drop DeleteObject");
-            System.out.println("[PASS] Smart per-task tool pruning");
+            check(cdsSubset.size() == fullSet.size(), "Every tool must be offered every turn (no keyword pruning)");
+            check(cdsSubset.stream().anyMatch(t -> "DeleteObject".equals(t.name())), "DeleteObject stays offered; the permission layer gates it");
+            System.out.println("[PASS] Full tool set offered every turn");
+
+            // Anthropic wire format: prompt-cache breakpoints, merged tool_results, output budget
+            List<ByokLlmClient.LlmMessage> wireHistory = List.of(
+                    ByokLlmClient.LlmMessage.user("read ZCL_A"),
+                    ByokLlmClient.LlmMessage.assistant("", List.of(
+                            new ByokLlmClient.ToolCall("t1", "GetClass", Map.of()),
+                            new ByokLlmClient.ToolCall("t2", "GetTable", Map.of()))),
+                    ByokLlmClient.LlmMessage.toolResult("t1", "GetClass", "src1"),
+                    ByokLlmClient.LlmMessage.toolResult("t2", "GetTable", "src2"),
+                    ByokLlmClient.LlmMessage.user("continue"));
+            Map<String, Object> wireBody = ByokLlmClient.buildAnthropicBody("claude-sonnet-5-6", "SYS", wireHistory, fullSet);
+            List<?> wireMsgs = (List<?>) wireBody.get("messages");
+            check(wireMsgs.size() == 3, "Tool results and follow-up must merge into one user turn, got " + wireMsgs.size());
+            List<?> mergedContent = (List<?>) ((Map<?, ?>) wireMsgs.get(2)).get("content");
+            check(mergedContent.size() == 3, "Merged user turn must hold two tool_results plus the follow-up text");
+            check(Integer.valueOf(16000).equals(wireBody.get("max_tokens")), "Output budget must be 16000");
+            check(wireBody.get("system").toString().contains("ephemeral"), "System prompt needs a cache_control breakpoint");
+            List<?> wireTools = (List<?>) wireBody.get("tools");
+            check(((Map<?, ?>) wireTools.get(wireTools.size() - 1)).containsKey("cache_control"), "Last tool needs a cache_control breakpoint");
+            check("zcl_x".equals(AgentOrchestrator.objectKey(Map.of("object_uri", "/sap/bc/adt/oo/classes/ZCL_X?x=1"))),
+                    "objectKey must keep the last URI segment, lower-cased, without the query");
+            System.out.println("[PASS] Anthropic request shape (cache breakpoints, merged tool_results, objectKey)");
 
             // Test CustomObjectScanner (Z*/Y* reference hint without false positives)
             String sampleAbap = "CLASS zcl_main DEFINITION.\n  DATA lo TYPE REF TO zcl_helper.\n  DATA lv_x TYPE i VALUE 0. \" ZERO ZONE\n  SELECT * FROM ztbl_orders INTO TABLE @DATA(lt).\nENDCLASS.";

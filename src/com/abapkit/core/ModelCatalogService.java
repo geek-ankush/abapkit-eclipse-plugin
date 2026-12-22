@@ -98,9 +98,9 @@ public final class ModelCatalogService {
     public static List<ModelInfo> fallbackModels(LlmProvider provider) {
         return switch (provider) {
             case ANTHROPIC -> List.of(
-                    new ModelInfo("claude-3-5-haiku-latest", Tier.FAST),
-                    new ModelInfo("claude-sonnet-4-20250514", Tier.BALANCED),
-                    new ModelInfo("claude-opus-4-20250514", Tier.REASONING)
+                    new ModelInfo("claude-haiku-5-5", Tier.FAST),
+                    new ModelInfo("claude-sonnet-5-6", Tier.BALANCED),
+                    new ModelInfo("claude-opus-5-6", Tier.REASONING)
             );
             case OPENAI_COMPATIBLE -> List.of(
                     new ModelInfo("gpt-4.1-mini", Tier.FAST),
@@ -202,7 +202,7 @@ public final class ModelCatalogService {
         else if (m.startsWith("gemma-")) score -= 40;
 
         // Prefer newer generations
-        if (m.contains("2.5") || m.contains("gemini-3") || m.contains("claude-4") || m.contains("claude-sonnet-4") || m.contains("claude-opus-4") || m.contains("gpt-5") || m.contains("gpt-4.1")) {
+        if (m.contains("2.5") || m.contains("gemini-3") || m.contains("claude-5") || m.contains("claude-fable") || m.contains("claude-4") || m.contains("claude-sonnet-4") || m.contains("claude-opus-4") || m.contains("gpt-5") || m.contains("gpt-4.1")) {
             score += 20;
         } else if (m.contains("2.0") || m.contains("3-7") || m.contains("3-5") || m.contains("gpt-4o")) {
             score += 10;

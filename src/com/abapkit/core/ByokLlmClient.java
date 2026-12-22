@@ -294,55 +294,12 @@ public final class ByokLlmClient {
         };
     }
 
-    @SuppressWarnings("unchecked")
+    /** Output budget per Anthropic turn. 4096 was truncating long ABAP sources mid-tool-call. */
+    static final int ANTHROPIC_MAX_TOKENS = 16000;
+
     private LlmMessage callAnthropic(LlmConfig config, String systemPrompt, List<LlmMessage> history, List<McpTool> tools)
             throws IOException, InterruptedException {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("model", config.effectiveModel());
-        body.put("max_tokens", 4096);
-        if (systemPrompt != null && !systemPrompt.isBlank()) {
-            body.put("system", systemPrompt);
-        }
-
-        List<Map<String, Object>> messages = new ArrayList<>();
-        for (LlmMessage m : history) {
-            if ("user".equals(m.role())) {
-                messages.add(Map.of("role", "user", "content", m.text() == null ? "" : m.text()));
-            } else if ("assistant".equals(m.role())) {
-                List<Map<String, Object>> blocks = new ArrayList<>();
-                if (m.text() != null && !m.text().isEmpty()) {
-                    blocks.add(Map.of("type", "text", "text", m.text()));
-                }
-                for (ToolCall tc : m.toolCalls()) {
-                    Map<String, Object> b = new LinkedHashMap<>();
-                    b.put("type", "tool_use");
-                    b.put("id", tc.id());
-                    b.put("name", tc.name());
-                    b.put("input", tc.arguments());
-                    blocks.add(b);
-                }
-                messages.add(Map.of("role", "assistant", "content", blocks));
-            } else if ("tool".equals(m.role())) {
-                Map<String, Object> b = new LinkedHashMap<>();
-                b.put("type", "tool_result");
-                b.put("tool_use_id", m.toolCallId());
-                b.put("content", m.text() == null ? "" : m.text());
-                messages.add(Map.of("role", "user", "content", List.of(b)));
-            }
-        }
-        body.put("messages", messages);
-
-        if (tools != null && !tools.isEmpty()) {
-            List<Map<String, Object>> toolDefs = new ArrayList<>();
-            for (McpTool t : tools) {
-                Map<String, Object> td = new LinkedHashMap<>();
-                td.put("name", t.name());
-                td.put("description", t.description());
-                td.put("input_schema", t.inputSchema());
-                toolDefs.add(td);
-            }
-            body.put("tools", toolDefs);
-        }
+        Map<String, Object> body = buildAnthropicBody(config.effectiveModel(), systemPrompt, history, tools);
 
         HttpRequest req = HttpRequest.newBuilder()
                 .uri(URI.create(config.effectiveBaseUrl() + "/v1/messages"))
@@ -375,7 +332,103 @@ public final class ByokLlmClient {
                 }
             }
         }
+        Object stopReason = resp.get("stop_reason");
+        if ("max_tokens".equals(stopReason)) {
+            textOut.append("\n\n[Response cut off at the output token limit. Reply 'continue' to resume.]");
+        }
         return LlmMessage.assistant(textOut.toString(), calls);
+    }
+
+    /**
+     * Builds the Anthropic Messages API request body.
+     * Public so CoreSelfTest can verify the wire format offline.
+     *
+     * <ul>
+     *   <li>System prompt and the last tool definition carry {@code cache_control} (prompt caching),
+     *       so the large static prefix is billed at the cached rate on later turns.</li>
+     *   <li>All tool_result blocks of one assistant turn, plus any follow-up user text, are merged into
+     *       a single user message, as the Messages API requires.</li>
+     * </ul>
+     */
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> buildAnthropicBody(String model, String systemPrompt, List<LlmMessage> history, List<McpTool> tools) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", model);
+        body.put("max_tokens", ANTHROPIC_MAX_TOKENS);
+        if (systemPrompt != null && !systemPrompt.isBlank()) {
+            body.put("system", List.of(Map.of(
+                    "type", "text",
+                    "text", systemPrompt,
+                    "cache_control", Map.of("type", "ephemeral"))));
+        }
+
+        List<Map<String, Object>> messages = new ArrayList<>();
+        for (LlmMessage m : history) {
+            if ("user".equals(m.role())) {
+                appendAnthropicBlock(messages, "user",
+                        Map.of("type", "text", "text", m.text() == null || m.text().isBlank() ? "(empty)" : m.text()));
+            } else if ("assistant".equals(m.role())) {
+                List<Map<String, Object>> blocks = new ArrayList<>();
+                if (m.text() != null && !m.text().isBlank()) {
+                    blocks.add(Map.of("type", "text", "text", m.text()));
+                }
+                for (ToolCall tc : m.toolCalls()) {
+                    Map<String, Object> b = new LinkedHashMap<>();
+                    b.put("type", "tool_use");
+                    b.put("id", tc.id());
+                    b.put("name", tc.name());
+                    b.put("input", tc.arguments());
+                    blocks.add(b);
+                }
+                if (blocks.isEmpty()) {
+                    blocks.add(Map.of("type", "text", "text", "(no output)"));
+                }
+                Map<String, Object> am = new LinkedHashMap<>();
+                am.put("role", "assistant");
+                am.put("content", blocks);
+                messages.add(am);
+            } else if ("tool".equals(m.role())) {
+                Map<String, Object> b = new LinkedHashMap<>();
+                b.put("type", "tool_result");
+                b.put("tool_use_id", m.toolCallId());
+                b.put("content", m.text() == null ? "" : m.text());
+                appendAnthropicBlock(messages, "user", b);
+            }
+        }
+        body.put("messages", messages);
+
+        if (tools != null && !tools.isEmpty()) {
+            List<Map<String, Object>> toolDefs = new ArrayList<>();
+            for (McpTool t : tools) {
+                Map<String, Object> td = new LinkedHashMap<>();
+                td.put("name", t.name());
+                td.put("description", t.description());
+                td.put("input_schema", t.inputSchema());
+                toolDefs.add(td);
+            }
+            // Cache breakpoint after the full tool list (system + tools prefix is then cached as one block)
+            toolDefs.get(toolDefs.size() - 1).put("cache_control", Map.of("type", "ephemeral"));
+            body.put("tools", toolDefs);
+        }
+        return body;
+    }
+
+    /** Appends a content block, merging into the previous message when it has the same role. */
+    @SuppressWarnings("unchecked")
+    private static void appendAnthropicBlock(List<Map<String, Object>> messages, String role, Map<String, Object> block) {
+        if (!messages.isEmpty()) {
+            Map<String, Object> last = messages.get(messages.size() - 1);
+            if (role.equals(last.get("role")) && last.get("content") instanceof List<?>) {
+                ((List<Object>) last.get("content")).add(block);
+                return;
+            }
+        }
+        List<Object> content = new ArrayList<>();
+        content.add(block);
+        Map<String, Object> msg = new LinkedHashMap<>();
+        msg.put("role", role);
+        msg.put("content", content);
+        messages.add(msg);
     }
 
     @SuppressWarnings("unchecked")
