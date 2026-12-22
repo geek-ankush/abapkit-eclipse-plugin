@@ -3,6 +3,8 @@ name: Build and publish p2 update site
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
