@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<site>
+   <feature id="com.abapkit.eclipse.ai.feature" version="0.0.0">
+      <category name="abapkit"/>
+   </feature>
+   <category-def name="abapkit" label="AbapKit AI for SAP ABAP">
+      <description>BYOK AI assistant for SAP ABAP development in Eclipse ADT.</description>
+   </category-def>
+</site>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feature id="com.abapkit.eclipse.ai.feature"
+         label="AbapKit AI - SAP Development Assistant (BYOK)"
+         version="1.1.0.qualifier"
+         provider-name="AbapKit Local">
+
+   <description>
+      Bring-your-own-key AI chat assistant for SAP ABAP development in Eclipse ADT.
+      Works with Anthropic Claude, OpenAI-compatible and Google Gemini models and the abapkit-mcp server.
+   </description>
+
+   <plugin
+         id="com.abapkit.eclipse.ai"
+         download-size="0"
+         install-size="0"
+         version="0.0.0"
+         unpack="false"/>
+</feature>

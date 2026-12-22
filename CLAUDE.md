@@ -17,15 +17,15 @@ No Maven, Gradle, or JUnit is required locally.
 $out = "out_test"
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-$coreFiles = (Get-ChildItem src\com\abapkit\core -Filter "*.java").FullName
-javac --release 21 -encoding UTF-8 -d $out $coreFiles test\CoreSelfTest.java
+$coreFiles = (Get-ChildItem plugins\com.abapkit.eclipse.ai\src\com\abapkit\core -Filter "*.java").FullName
+javac --release 21 -encoding UTF-8 -d $out $coreFiles plugins\com.abapkit.eclipse.ai\test\CoreSelfTest.java
 java -cp $out CoreSelfTest
 ```
 
 ### 2. Compile, Verify Static Init, Package & Install to Eclipse `dropins\`
 - Compile `src\` against `<eclipse-p2>/pool/plugins/*.jar` using a `javac @argfile` with **forward slashes** (`/`) in paths (avoids Windows backslash escaping in `@argfile` and command-line length limits).
 - Verify `Class.forName("com.abapkit.eclipse.ai.ui.MarkdownBlockRenderer")` passes cleanly (catches duplicate keys in `Set.of(...)`).
-- Copy `plugin.xml` into `build_classes`, package with `jar cfm dist\com.abapkit.eclipse.ai_1.0.0.jar META-INF\MANIFEST.MF -C build_classes .`, and copy to `<eclipse>\dropins\`.
+- Copy `plugin.xml` into `build_classes`, package with `jar cfm dist\com.abapkit.eclipse.ai_1.0.0.jar plugins\com.abapkit.eclipse.ai\META-INF\MANIFEST.MF -C build_classes .`, and copy to `<eclipse>\dropins\`.
 - Restart Eclipse with `-clean`.
 
 ## Architecture
