@@ -1186,10 +1186,24 @@ public class ChatView extends ViewPart {
                 return true;
             }
             case "/compact" -> {
-                String res = Activator.getDefault().getOrCreateOrchestrator().compactHistoryNow();
-                updateTokenBadge();
-                addInfoCard("Context Compacted", res);
-                updateStatus(res);
+                if (busyState) {
+                    updateStatus("Wait for the current run to finish before compacting");
+                    return true;
+                }
+                updateStatus("Compacting conversation with a model summary...");
+                AgentOrchestrator orchestrator = Activator.getDefault().getOrCreateOrchestrator();
+                LlmConfig config = Activator.getDefault().loadLlmConfig();
+                Thread worker = new Thread(() -> {
+                    String res = orchestrator.compactWithModel(config);
+                    Display.getDefault().asyncExec(() -> {
+                        if (input == null || input.isDisposed()) return;
+                        updateTokenBadge();
+                        addInfoCard("Context Compacted", res);
+                        updateStatus(res);
+                    });
+                }, "abapkit-compact");
+                worker.setDaemon(true);
+                worker.start();
                 return true;
             }
             case "/stats" -> {
