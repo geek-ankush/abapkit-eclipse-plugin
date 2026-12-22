@@ -45,6 +45,11 @@
       </perspectiveExtension>
    </extension>
 
+   <!-- Open the chat view on workbench start (perspectiveExtension alone does not reach existing workspaces) -->
+   <extension point="org.eclipse.ui.startup">
+      <startup class="com.abapkit.eclipse.ai.handlers.ShowChatOnStartup"/>
+   </extension>
+
    <!-- Preferences -->
    <extension point="org.eclipse.ui.preferencePages">
       <page
