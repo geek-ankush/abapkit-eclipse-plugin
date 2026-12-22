@@ -1,4 +1,5 @@
 import com.abapkit.core.AdtProjectScanner;
+import com.abapkit.core.PlanState;
 import com.abapkit.core.AgentOrchestrator;
 import com.abapkit.core.ByokLlmClient;
 import com.abapkit.core.ChatHistoryStore;
@@ -340,6 +341,46 @@ public final class CoreSelfTest {
             check(refHint.contains("WhereUsed") && refHint.contains("ZCL_HELPER"), "Should build reference hint");
             System.out.println("[PASS] CustomObjectScanner Z*/Y* reference detection");
 
+            // Structured plan: validation, replan detection, progress
+            PlanState ps = new PlanState();
+            check("update_plan".equals(PlanState.toolDefinition().name()), "update_plan tool must be defined");
+            check(ps.apply(Map.of("steps", List.of(Map.of("title", "Read ZCL_A", "status", "in_progress"), Map.of("title", "Patch ZCL_A")))).startsWith("Plan saved"), "Valid plan must be saved");
+            check(ps.apply(Map.of("steps", List.of(Map.of("title", "a", "status", "in_progress"), Map.of("title", "b", "status", "in_progress")))).startsWith("ERROR"), "Two in_progress steps must be refused");
+            check(ps.apply(Map.of("steps", List.of(Map.of("title", "a", "status", "bogus")))).startsWith("ERROR"), "Unknown status must be refused");
+            check(ps.apply(Map.of("steps", List.of())).startsWith("ERROR"), "Empty plan must be refused");
+            check(ps.replanCount() == 0, "Refused updates must not count as replans");
+            String rp = ps.apply(Map.of("steps", List.of(Map.of("title", "Read ZCL_A", "status", "done"), Map.of("title", "Re-check ZCL_A", "status", "in_progress")), "replan_reason", "CheckSyntax failed"));
+            check(ps.replanCount() == 1 && rp.contains("REPLAN #1: CheckSyntax failed"), "Changed titles with a reason must count as a replan: " + rp);
+            check(ps.progressLine().startsWith("1/2 done"), "Progress line: " + ps.progressLine());
+            ps.apply(Map.of("steps", List.of(Map.of("title", "Read ZCL_A", "status", "done"), Map.of("title", "Re-check ZCL_A", "status", "done"))));
+            check(ps.replanCount() == 1, "A status-only update must not count as a replan");
+            System.out.println("[PASS] update_plan validation, replan detection and progress");
+
+            // Verifier verdicts and parent context for sub-agents
+            check(AgentOrchestrator.verifierReportsFailure("Object ZCL_A has an error.\nFAIL"), "FAIL verdict must be detected");
+            check(!AgentOrchestrator.verifierReportsFailure("All objects active.\nPASS"), "PASS verdict must not be a failure");
+            check(!AgentOrchestrator.verifierReportsFailure("no failures found\nPASS"), "Lower-case 'failures' must not count as FAIL");
+            String ctx = AgentOrchestrator.buildParentContext(new java.util.LinkedHashSet<>(List.of("/sap/bc/adt/oo/classes/zcl_a")), ps);
+            check(ctx.contains("zcl_a") && ctx.contains("[x] Re-check ZCL_A"), "Parent context must list changed objects and the plan: " + ctx);
+            Map<String, Object> withCtx = AgentOrchestrator.withParentContext(Map.of("role", "verifier", "task", "Check it"), new java.util.LinkedHashSet<>(), null);
+            check(String.valueOf(withCtx.get("task")).startsWith("Check it") && String.valueOf(withCtx.get("task")).contains("[Parent context"), "Spawn task must receive parent context");
+            String waitOut = new SubAgentManager(llm, mcp).handleToolCall("wait_for_agents", Map.of("agent_ids", List.of("agent-99")), null, List.of(), null);
+            check(waitOut.contains("Unknown agent_id: agent-99"), "wait_for_agents must report unknown ids: " + waitOut);
+            System.out.println("[PASS] Verifier verdict parsing, parent context and wait_for_agents");
+
+            // Compaction: bounded transcript and model-summary fallback never blocks
+            List<ByokLlmClient.LlmMessage> longHistory = new java.util.ArrayList<>();
+            for (int i = 0; i < 40; i++) longHistory.add(ByokLlmClient.LlmMessage.user("message " + i + " " + "x".repeat(500)));
+            String tr = ContextCompactor.transcriptOf(longHistory, 4000);
+            check(tr.length() <= 4200 && tr.contains("message 39") && !tr.contains("message 0 "), "Transcript must keep the newest lines within budget");
+            AgentOrchestrator fallback = new AgentOrchestrator(llm, mcp);
+            fallback.restoreConversationHistory(longHistory);
+            String fbRes = fallback.compactWithModel(new LlmConfig(LlmProvider.ANTHROPIC, "sk-test", "http://127.0.0.1:1", "claude-test", 8, 2));
+            check(fallback.getHistory().size() < longHistory.size() && fallback.getHistory().get(0).text().contains("Compacted earlier conversation"),
+                    "Fallback compaction must shrink history: " + fbRes);
+            check(ContextCompactor.DEFAULT_AUTO_COMPACT_TOKENS >= 28_000, "Auto-compaction is a soft threshold");
+            System.out.println("[PASS] Compaction: bounded transcript and model-summary fallback");
+
             AtomicInteger subCall = new AtomicInteger();
             HttpServer subServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             String subUrl = "http://127.0.0.1:" + subServer.getAddress().getPort();
@@ -375,7 +416,7 @@ public final class CoreSelfTest {
                 AgentOrchestrator parent = new AgentOrchestrator(llm, mcp, manager);
                 String subReply = parent.ask(new LlmConfig(LlmProvider.ANTHROPIC, "sk-test", subUrl, "claude-test", 8, 15),
                         "Spawn verifier sub-agent to check CDS tools", null);
-                check(parent.getAdvertisedTools().size() == 72, "Expected 72 tools (68 MCP + 4 sub-agent), got " + parent.getAdvertisedTools().size());
+                check(parent.getAdvertisedTools().size() == 74, "Expected 74 tools (68 MCP + 5 sub-agent + update_plan), got " + parent.getAdvertisedTools().size());
                 check(subReply.contains("Main OK"), "Sub-agent orchestration reply: " + subReply);
                 System.out.println("[PASS] Sub-agent spawn/read-only-filter/wait/list end-to-end");
             } finally {

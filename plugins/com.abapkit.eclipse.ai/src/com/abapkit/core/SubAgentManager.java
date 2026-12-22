@@ -48,7 +48,7 @@ public final class SubAgentManager {
     }
 
     public static final Set<String> SUB_AGENT_TOOL_NAMES = Set.of(
-            "spawn_agent", "list_agents", "get_agent_result", "wait_for_agent"
+            "spawn_agent", "list_agents", "get_agent_result", "wait_for_agent", "wait_for_agents"
     );
 
     private static final String[] MUTATING_PREFIXES = {
@@ -117,6 +117,20 @@ public final class SubAgentManager {
                                 "timeout_seconds", Map.of("type", "integer", "description", "Maximum seconds to wait (default: 120)")
                         ),
                         "required", List.of("agent_id")
+                )
+        ));
+
+        list.add(new McpTool(
+                "wait_for_agents",
+                "Wait for several spawned sub-agents at once and return every report. Use after spawning independent agents in the same reply. Shares one timeout across all of them.",
+                Map.of(
+                        "type", "object",
+                        "properties", Map.of(
+                                "agent_ids", Map.of("type", "array", "items", Map.of("type", "string"),
+                                        "description", "IDs returned by spawn_agent"),
+                                "timeout_seconds", Map.of("type", "integer", "description", "Shared maximum seconds to wait (default: 120)")
+                        ),
+                        "required", List.of("agent_ids")
                 )
         ));
 
@@ -246,6 +260,39 @@ public final class SubAgentManager {
                             "error", ex.getMessage() == null ? ex.toString() : ex.getMessage()
                     ));
                 }
+            }
+            case "wait_for_agents" -> {
+                if (!(args.get("agent_ids") instanceof List<?> ids) || ids.isEmpty()) {
+                    yield "ERROR: wait_for_agents needs a non-empty `agent_ids` array.";
+                }
+                int timeoutSec = args.get("timeout_seconds") instanceof Number n ? Math.max(1, n.intValue()) : 120;
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec);
+                List<Map<String, Object>> out = new ArrayList<>();
+                for (Object rawId : ids) {
+                    String id = String.valueOf(rawId);
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("agent_id", id);
+                    AgentRun r = runs.get(id);
+                    if (r == null) {
+                        entry.put("error", "Unknown agent_id: " + id);
+                        out.add(entry);
+                        continue;
+                    }
+                    long remainingNs = Math.max(TimeUnit.SECONDS.toNanos(1), deadline - System.nanoTime());
+                    entry.put("role", r.role);
+                    try {
+                        entry.put("result", r.future.get(remainingNs, TimeUnit.NANOSECONDS));
+                        entry.put("status", r.status.name());
+                    } catch (TimeoutException te) {
+                        entry.put("status", r.status.name());
+                        entry.put("message", "Still running; call wait_for_agents again for this id.");
+                    } catch (Exception ex) {
+                        entry.put("status", r.status.name());
+                        entry.put("error", ex.getMessage() == null ? ex.toString() : ex.getMessage());
+                    }
+                    out.add(entry);
+                }
+                yield Json.stringify(Map.of("count", out.size(), "agents", out));
             }
             default -> "ERROR: Unknown sub-agent tool: " + toolName;
         };

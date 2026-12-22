@@ -29,6 +29,13 @@ public final class AgentOrchestrator {
             "- When the user refers to attached code or a local file, use that text. Do not go to SAP for it.",
             "- Say an object was created, changed or activated only when the tool returned success.",
             "",
+            "PLANNING, BUILD AND SUB-AGENTS",
+            "- For a task with 3 or more steps, call update_plan first and keep exactly one step in_progress. Update the plan as each step finishes.",
+            "- If a check fails or the request changes, call update_plan again with replan_reason before you change anything.",
+            "- The build cycle after each write is: ActivateObjects, CheckSyntax, then the verifier report. A FAIL means replan and fix. Never report success over a FAIL.",
+            "- For independent checks, spawn several read-only sub-agents in ONE reply (for example a researcher and a reviewer), then call wait_for_agents with all their agent_ids.",
+            "- Sub-agents automatically receive the changed objects and the current plan. Do not repeat them in the task text.",
+            "",
             "DOCS AND WEB TOOLS (use them to ground answers and cut down guessing)",
             "- Before you explain or write ABAP syntax you are not certain about, search SapHelpSearch and read the topic with SapHelpFetch. Quote the topic, not memory.",
             "- Before you use a language feature that depends on the release (NEW, VALUE, FOR, string templates, CDS features, RAP options), check it with AbapFeatureMatrix.",
@@ -88,6 +95,7 @@ public final class AgentOrchestrator {
     private List<McpTool> cachedMcpTools;
     private List<McpTool> advertisedTools;
     private ModelRouter.RoutingDecision lastDecision;
+    private final PlanState plan = new PlanState();
 
     public void setWorkspaceRoot(java.nio.file.Path root) {
         this.workspaceRoot = root;
@@ -121,6 +129,41 @@ public final class AgentOrchestrator {
         history.addAll(compacted);
         int afterTokens = estimateContextTokens();
         return "Compacted " + beforeCount + " -> " + history.size() + " message(s) (~"
+                + beforeTokens + " -> ~" + afterTokens + " tokens).";
+    }
+
+    /**
+     * Summarises the older turns with the model (no tools), keeping the recent turns verbatim.
+     * Any failure or empty answer falls back to the deterministic summary, so compaction never blocks a request.
+     */
+    public String compactWithModel(LlmConfig config) {
+        int keep = ContextCompactor.DEFAULT_KEEP_RECENT;
+        int split = history.size() - Math.max(2, keep);
+        if (history.size() <= keep + 2 || split <= 0 || config == null) {
+            return compactHistoryNow();
+        }
+        int beforeTokens = estimateContextTokens();
+        int beforeCount = history.size();
+        String transcript = ContextCompactor.transcriptOf(history.subList(0, split), ContextCompactor.SUMMARY_INPUT_CHARS);
+        String summary = "";
+        try {
+            LlmMessage reply = llmClient.send(config, ContextCompactor.SUMMARY_SYSTEM_PROMPT,
+                    List.of(LlmMessage.user("Summarize this earlier conversation:\n\n" + transcript)), List.of());
+            summary = reply.text() == null ? "" : reply.text().trim();
+        } catch (Exception ex) {
+            // Core stays free of Eclipse APIs. The deterministic summary below keeps the turn going.
+            summary = "";
+        }
+        if (summary.isBlank()) {
+            return compactHistoryNow();
+        }
+        List<LlmMessage> out = new ArrayList<>();
+        out.add(LlmMessage.user("[Compacted earlier conversation: " + split + " message(s) summarized by the model]\n" + summary));
+        out.addAll(history.subList(split, history.size()));
+        history.clear();
+        history.addAll(out);
+        int afterTokens = estimateContextTokens();
+        return "Compacted " + beforeCount + " -> " + history.size() + " message(s) with a model summary (~"
                 + beforeTokens + " -> ~" + afterTokens + " tokens).";
     }
 
@@ -259,6 +302,7 @@ public final class AgentOrchestrator {
 
     private static List<McpTool> buildAdvertisedTools(List<McpTool> mcpTools, SubAgentManager manager) {
         List<McpTool> combined = new ArrayList<>(mcpTools);
+        combined.add(PlanState.toolDefinition());
         if (manager != null) {
             combined.addAll(SubAgentManager.subAgentToolDefinitions());
         }
@@ -299,7 +343,7 @@ public final class AgentOrchestrator {
         repairDanglingToolCalls();
         history.add(LlmMessage.user(userPrompt));
         if (ContextCompactor.needsCompaction(history, effectiveSystemPrompt(), ContextCompactor.DEFAULT_AUTO_COMPACT_TOKENS)) {
-            emit(onStatus, compactHistoryNow());
+            emit(onStatus, compactWithModel(llmConfig));
         }
 
         boolean includeTools = shouldAttachTools(userPrompt, roleHint, sapSystemConfigured);
@@ -356,6 +400,8 @@ public final class AgentOrchestrator {
         boolean subAgentSpawned = false;
         int autoFixAttempts = 0;
         final int maxAutoFixAttempts = 2;
+        int verifyRepairs = 0;
+        final int maxVerifyRepairs = 2;
         try {
             for (int step = 1; step <= maxSteps; step++) {
                 if (cancelled.get()) {
@@ -422,11 +468,22 @@ public final class AgentOrchestrator {
                         finalText += "\n\n---\n**⚠ Unactivated object(s):** " + String.join(", ", pendingActivationUris)
                                 + "\nRun `ActivateObjects` or check syntax errors in ADT.";
                     }
-                    // Auto-verification: run a read-only syntax check + verifier sub-agent report after writes
+                    // Build cycle after writes: syntax, ATC and the verifier verdict. A FAIL sends the agent back to replan (bounded).
                     if (!mutatedUris.isEmpty() && !cancelled.get()) {
-                        String verifyBlock = runAutoVerification(mutatedUris, llmConfig, subAgentSpawned, onStatus);
-                        if (!verifyBlock.isBlank()) {
-                            finalText += "\n\n---\n" + verifyBlock;
+                        VerificationOutcome verdict = runAutoVerification(mutatedUris, llmConfig, subAgentSpawned, onStatus);
+                        if (verdict.failed() && verifyRepairs < maxVerifyRepairs && step < maxSteps && !toolsForTurn.isEmpty() && !cancelled.get()) {
+                            verifyRepairs++;
+                            emit(onStatus, "Verification failed - replanning (repair " + verifyRepairs + "/" + maxVerifyRepairs + ")");
+                            history.add(LlmMessage.user(
+                                    "SYSTEM VERIFY (repair " + verifyRepairs + "/" + maxVerifyRepairs + "): independent verification found problems:\n\n"
+                                            + verdict.findings()
+                                            + "\n\nReplan now: call update_plan with the repair steps (mark the failing step in_progress and set replan_reason), "
+                                            + "fix the objects with the Patch/Modify tools, ActivateObjects, CheckSyntax, then give your final answer."
+                            ));
+                            continue;
+                        }
+                        if (!verdict.report().isBlank()) {
+                            finalText += "\n\n---\n" + verdict.report();
                         }
                     }
                     telemetry.recordTurn(
@@ -451,12 +508,22 @@ public final class AgentOrchestrator {
                         history.add(LlmMessage.toolResult(tc.id(), tc.name(), refusal));
                         continue;
                     }
+                    if (PlanState.TOOL_NAME.equals(effectiveName)) {
+                        String planOutput = plan.apply(effectiveArgs);
+                        emit(onStatus, "Plan: " + plan.progressLine());
+                        telemetry.recordToolCall(effectiveName, planOutput.startsWith("ERROR"));
+                        history.add(LlmMessage.toolResult(tc.id(), tc.name(), planOutput));
+                        continue;
+                    }
                     emit(onStatus, "Calling tool: " + effectiveName + "...");
                     String toolOutput;
                     if (subAgentManager != null && SubAgentManager.isSubAgentTool(tc.name())) {
                         if ("spawn_agent".equals(tc.name())) subAgentSpawned = true;
+                        Map<String, Object> subArgs = "spawn_agent".equals(tc.name())
+                                ? withParentContext(tc.arguments(), mutatedUris, plan)
+                                : tc.arguments();
                         toolOutput = subAgentManager.handleToolCall(
-                                tc.name(), tc.arguments(), llmConfig, cachedMcpTools, onStatus
+                                tc.name(), subArgs, llmConfig, cachedMcpTools, onStatus
                         );
                         telemetry.recordToolCall(tc.name(), looksLikeToolError(toolOutput));
                     } else if (LocalWorkspaceTools.isLocalTool(effectiveName)) {
@@ -679,51 +746,98 @@ public final class AgentOrchestrator {
         }
     }
 
-    private String runAutoVerification(
+    /** Outcome of the post-write build check. {@code failed} drives the bounded replan loop. */
+    record VerificationOutcome(String report, boolean failed, String findings) {}
+
+    static final int VERIFIER_TIMEOUT_SECONDS = 120;
+
+    private VerificationOutcome runAutoVerification(
             java.util.Set<String> mutatedUris,
             LlmConfig llmConfig,
             boolean subAgentAlreadySpawned,
             Consumer<String> onStatus
     ) {
-        StringBuilder report = new StringBuilder("**Auto-Verification (CheckSyntax");
-        if (atcAutoCheck) report.append(" + ATC [").append(atcDefaultVariant).append("]");
-        report.append(")**\n");
+        StringBuilder body = new StringBuilder();
+        StringBuilder findings = new StringBuilder();
+        boolean failed = false;
         for (String uri : mutatedUris) {
             try {
                 emit(onStatus, "Verifying syntax: " + uri);
                 String chk = mcpClient.callTool("CheckSyntax", Map.of("object_uri", uri));
-                report.append("- `").append(uri).append("`: ").append(firstLine(chk)).append('\n');
+                boolean bad = hasSyntaxErrors(chk);
+                failed |= bad;
+                body.append("- `").append(uri).append("`: ").append(bad ? "FAIL - " : "").append(firstLine(chk)).append('\n');
+                if (bad) findings.append("CheckSyntax errors in ").append(uri).append(":\n").append(chk.trim()).append("\n\n");
             } catch (Exception ex) {
-                report.append("- `").append(uri).append("`: verification error — ").append(ex.getMessage()).append('\n');
+                body.append("- `").append(uri).append("`: verification error — ").append(ex.getMessage()).append('\n');
             }
             if (atcAutoCheck) {
                 try {
                     emit(onStatus, "Running ATC (" + atcDefaultVariant + "): " + uri);
                     String atc = mcpClient.callTool("RunAtcCheck", Map.of("object_uri", uri, "variant", atcDefaultVariant));
-                    report.append("  - ATC: ").append(firstLine(atc)).append('\n');
+                    body.append("  - ATC: ").append(firstLine(atc)).append('\n');
                 } catch (Exception ex) {
-                    report.append("  - ATC: skipped (").append(ex.getMessage()).append(")\n");
+                    body.append("  - ATC: skipped (").append(ex.getMessage()).append(")\n");
                 }
             }
         }
         if (subAgentManager != null && !subAgentAlreadySpawned) {
+            emit(onStatus, "Running verifier sub-agent...");
             try {
-                emit(onStatus, "Spawning verifier sub-agent...");
-                String task = "Independently verify these created/modified SAP objects for syntax, active state, Clean Core compliance (avoid direct DB hits, prefer released CDS/wrapper CDS), and package consistency: "
-                        + String.join(", ", mutatedUris);
-                subAgentManager.handleToolCall(
-                        "spawn_agent",
-                        Map.of("role", "verifier", "task", task, "readonly", true),
-                        llmConfig,
-                        cachedMcpTools,
-                        onStatus
-                );
-                report.append("\n**Verifier Sub-Agent:** Started read-only verifier — open the **Agents** drawer to see its full report.");
+                String task = "Independently verify these created/modified SAP objects for syntax, active state, Clean Core compliance "
+                        + "(avoid direct DB hits, prefer released CDS/wrapper CDS), and package consistency: "
+                        + String.join(", ", mutatedUris)
+                        + ". End your report with the single word PASS or FAIL on its own line.";
+                SubAgentManager.AgentRun run = subAgentManager.spawn("verifier", task, true, llmConfig, cachedMcpTools, onStatus);
+                try {
+                    String verdictText = run.future.get(VERIFIER_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
+                    boolean bad = verifierReportsFailure(verdictText);
+                    failed |= bad;
+                    body.append("\n**Verifier:** ").append(bad ? "FAIL" : "PASS").append('\n');
+                    body.append(truncate(verdictText, 1200)).append('\n');
+                    if (bad) findings.append("Verifier sub-agent report:\n").append(truncate(verdictText, 3000)).append('\n');
+                } catch (java.util.concurrent.TimeoutException te) {
+                    body.append("\n**Verifier:** still running after ").append(VERIFIER_TIMEOUT_SECONDS)
+                            .append("s; open the **Agents** drawer for its report.\n");
+                }
             } catch (Exception ex) {
-                report.append("\n**Verifier Sub-Agent:** skipped (").append(ex.getMessage()).append(')');
+                body.append("\n**Verifier:** skipped (").append(ex.getMessage()).append(")\n");
             }
         }
-        return report.toString().trim();
+        String header = failed ? "**Auto-Verification: FAIL**" : "**Auto-Verification: PASS**";
+        String report = body.isEmpty() ? "" : header + "\n" + body.toString().trim();
+        return new VerificationOutcome(report, failed, findings.toString().trim());
+    }
+
+    /** True when the verifier's final verdict says FAIL. The word must appear in capitals. */
+    public static boolean verifierReportsFailure(String text) {
+        return text != null && java.util.regex.Pattern.compile("\\bFAIL\\b").matcher(text).find();
+    }
+
+    /** Appends the changed objects and the current plan to a sub-agent task (the sub-agent starts with no parent history). */
+    public static Map<String, Object> withParentContext(Map<String, Object> args, java.util.Set<String> changedUris, PlanState planState) {
+        Map<String, Object> copy = new java.util.HashMap<>(args == null ? Map.of() : args);
+        Object task = copy.get("task");
+        copy.put("task", (task == null ? "" : String.valueOf(task)) + "\n\n" + buildParentContext(changedUris, planState));
+        return copy;
+    }
+
+    public static String buildParentContext(java.util.Set<String> changedUris, PlanState planState) {
+        StringBuilder sb = new StringBuilder("[Parent context from the main agent]\n");
+        if (changedUris == null || changedUris.isEmpty()) {
+            sb.append("Objects changed in this turn: none.\n");
+        } else {
+            sb.append("Objects changed in this turn: ").append(String.join(", ", changedUris)).append('\n');
+        }
+        if (planState != null && !planState.isEmpty()) {
+            sb.append("Current plan:\n").append(planState.render()).append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    private static String truncate(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : s.substring(0, max) + "...";
     }
 
     public static boolean hasSyntaxErrors(String checkSyntaxOutput) {
