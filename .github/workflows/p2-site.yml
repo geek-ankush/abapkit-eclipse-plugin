@@ -38,6 +38,8 @@ jobs:
           path: _site
 
   deploy:
+    # Only the main branch publishes; other branches just prove the build works.
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:
