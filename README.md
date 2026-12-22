@@ -85,6 +85,22 @@ A VS Code Copilot / Claude Code–grade **Bring-Your-Own-Key (BYOK)** AI assista
 
 ## Installation (Build & Drop-in)
 
+### Install from the update site (recommended)
+
+1. In Eclipse open **Help → Install New Software…**
+2. Click **Add…** and set **Location** to `https://geek-ankush.github.io/abapkit-eclipse-plugin/`
+3. Select **AbapKit AI - SAP Development Assistant (BYOK)**, follow the wizard, and restart Eclipse.
+
+Updates come from the same site: **Help → Check for Updates**.
+
+### Build the update site (Tycho)
+
+```powershell
+mvn -B -ntp clean verify
+```
+
+The p2 repository is written to `releng\site\target\repository`. CI (`.github/workflows/p2-site.yml`) builds the same site on every push to `main` and publishes it to GitHub Pages.
+
 ### Prerequisites
 - **Eclipse 2024+** with **ABAP Development Tools (ADT)**
 - **JDK 21+**
@@ -93,12 +109,12 @@ A VS Code Copilot / Claude Code–grade **Bring-Your-Own-Key (BYOK)** AI assista
 ### Run Core Self-Tests (Zero External Dependencies)
 ```powershell
 $out = "out_test"
-javac --release 21 -encoding UTF-8 -d $out (Get-ChildItem src\com\abapkit\core -Filter "*.java").FullName test\CoreSelfTest.java
+javac --release 21 -encoding UTF-8 -d $out (Get-ChildItem plugins\com.abapkit.eclipse.ai\src\com\abapkit\core -Filter "*.java").FullName plugins\com.abapkit.eclipse.ai\test\CoreSelfTest.java
 java -cp $out CoreSelfTest
 ```
 
 ### Build & Install OSGi Plugin JAR
-Compile all sources in `src\` against your Eclipse bundle pool (`<eclipse-p2>/pool/plugins/*.jar`) with `--release 21`, copy `plugin.xml`, package with `jar cfm dist\com.abapkit.eclipse.ai_1.0.0.jar META-INF\MANIFEST.MF -C build_classes .`, and copy the JAR into `<eclipse-install>\dropins\`.
+Compile all sources in `plugins\com.abapkit.eclipse.ai\src\` against your Eclipse bundle pool (`<eclipse-p2>/pool/plugins/*.jar`) with `--release 21`, copy `plugin.xml`, package with `jar cfm dist\com.abapkit.eclipse.ai_1.0.0.jar plugins\com.abapkit.eclipse.ai\META-INF\MANIFEST.MF -C build_classes .`, and copy the JAR into `<eclipse-install>\dropins\`.
 
 Then restart Eclipse with `-clean`:
 ```powershell
