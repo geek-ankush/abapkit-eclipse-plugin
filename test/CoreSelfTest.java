@@ -250,8 +250,8 @@ public final class CoreSelfTest {
         try (McpStdioClient mcp = new McpStdioClient(sapCfg)) {
             mcp.start();
             List<McpTool> tools = mcp.listTools();
-            check(tools.size() == 55, "Expected 55 tools in lean mode, got " + tools.size());
-            System.out.println("[PASS] Live Java -> Node MCP stdio (55 tools loaded)");
+            check(tools.size() == 62, "Expected 62 tools in lean mode, got " + tools.size());
+            System.out.println("[PASS] Live Java -> Node MCP stdio (62 tools loaded)");
 
             ByokLlmClient llm = new ByokLlmClient();
             AgentOrchestrator agent = new AgentOrchestrator(llm, mcp);
@@ -375,7 +375,7 @@ public final class CoreSelfTest {
                 AgentOrchestrator parent = new AgentOrchestrator(llm, mcp, manager);
                 String subReply = parent.ask(new LlmConfig(LlmProvider.ANTHROPIC, "sk-test", subUrl, "claude-test", 8, 15),
                         "Spawn verifier sub-agent to check CDS tools", null);
-                check(parent.getAdvertisedTools().size() == 59, "Expected 59 tools (55 MCP + 4 sub-agent), got " + parent.getAdvertisedTools().size());
+                check(parent.getAdvertisedTools().size() == 66, "Expected 66 tools (62 MCP + 4 sub-agent), got " + parent.getAdvertisedTools().size());
                 check(subReply.contains("Main OK"), "Sub-agent orchestration reply: " + subReply);
                 System.out.println("[PASS] Sub-agent spawn/read-only-filter/wait/list end-to-end");
             } finally {
