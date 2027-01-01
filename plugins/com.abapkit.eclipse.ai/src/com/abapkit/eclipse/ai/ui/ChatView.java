@@ -902,6 +902,9 @@ public class ChatView extends ViewPart {
             createPillButton(btns, "Allow Session", false, () -> {
                 if (!future.isDone()) { resolvedLbl.setText("✓ Allowed for session"); finish.run(); future.complete(UserResponse.ALLOW_SESSION); }
             });
+            createPillButton(btns, "Always Allow", false, () -> {
+                if (!future.isDone()) { resolvedLbl.setText("✓ Always allowed"); finish.run(); future.complete(UserResponse.ALLOW_ALWAYS); }
+            });
         }
         createPillButton(btns, "Deny", false, () -> {
             if (!future.isDone()) { resolvedLbl.setText("✗ Denied"); finish.run(); future.complete(UserResponse.DENY); }
@@ -1138,8 +1141,15 @@ public class ChatView extends ViewPart {
                 java.nio.file.Path ws = workspaceRootPath();
                 var customCmds = ProjectRulesLoader.loadCustomCommands(ws);
                 String customNote = customCmds.isEmpty() ? "" : "\nCustom commands: /" + String.join(", /", customCmds.keySet());
-                addInfoCard("Slash Commands",
+                addInfoCard("Slash Commands, #References && @Participants",
                         "/help — show this list\n"
+                                + "/plan <task> — read-only planning with clarifying questions\n"
+                                + "/problems — inspect Eclipse Problems markers\n"
+                                + "/changes — review git & staged Agent Changes\n"
+                                + "/commit — generate Conventional Commit message\n"
+                                + "/visualize — render SVG workflow diagram of last trace\n"
+                                + "/diagnostics — open redacted Session Diagnostic Report\n"
+                                + "/export — export current session as Markdown\n"
                                 + "/continue — resume from where the agent stopped\n"
                                 + "/retry — re-run the last prompt\n"
                                 + "/queue <prompt> — defer a follow-up until after the current turn\n"
@@ -1164,8 +1174,70 @@ public class ChatView extends ViewPart {
                                 + "/whereused <ZOBJ> — trace references for a Z*/Y* object\n"
                                 + "/verify [notes] — spawn a read-only verifier sub-agent\n"
                                 + "/agents — toggle Sub-Agents panel\n"
-                                + "/clear — archive this chat and start fresh"
+                                + "/clear — archive this chat and start fresh\n"
+                                + "#refs: #editor #selection #problems #changes #file:<path> #skill:<name> #knowledge:<name> #fetch:<url>\n"
+                                + "@participants: @workspace @sap @abap @terminal @eclipse @agent"
                                 + customNote);
+                return true;
+            }
+            case "/plan" -> {
+                if (modePicker != null && !modePicker.isDisposed()) modePicker.select(ChatMode.PLAN.ordinal());
+                Activator.getDefault().setDefaultChatMode(ChatMode.PLAN);
+                sendActualPrompt("Plan this task thoroughly (use AskQuestions if ambiguous, then call update_plan / CreatePlan): "
+                        + (rest.isEmpty() ? "Review workspace and propose improvements" : rest));
+                return true;
+            }
+            case "/visualize" -> {
+                AgentOrchestrator o = Activator.getDefault().getOrCreateOrchestrator();
+                var spec = com.abapkit.core.WorkflowSvgRenderer.fromTrace("AbapKit AI Execution Trace", o.getTelemetry().getTrace());
+                new WorkflowSvgDialog(getSite().getShell(), spec).open();
+                return true;
+            }
+            case "/diagnostics" -> {
+                try {
+                    AgentOrchestrator o = Activator.getDefault().getOrCreateOrchestrator();
+                    LlmConfig cfg = Activator.getDefault().loadLlmConfig();
+                    String md = ChatHistoryStore.buildDiagnosticReport(
+                            currentSessionId, "0.0.1", cfg.provider().name(), cfg.effectiveModel(),
+                            o.getChatMode().label(), o.getAdvertisedTools().size(), o.getTelemetry(),
+                            o.estimateContextTokens(), o.getTelemetry().getTrace(), o.getRecentErrors());
+                    addInfoCard("Session Diagnostic Report (Redacted)", md);
+                } catch (Exception ex) {
+                    addAssistantCard("Error", "Diagnostics failed: " + ex.getMessage(), true);
+                }
+                return true;
+            }
+            case "/export" -> {
+                var rec = new ChatHistoryStore.SessionRecord(currentSessionId, currentSessionId,
+                        System.currentTimeMillis(), Activator.getDefault().getOrCreateOrchestrator().getChatMode().label(),
+                        "", currentSessionMessages);
+                String md = ChatHistoryStore.exportMarkdown(rec);
+                try {
+                    java.nio.file.Path tmp = java.nio.file.Files.createTempFile("abapkit-session-", ".md");
+                    java.nio.file.Files.writeString(tmp, md, java.nio.charset.StandardCharsets.UTF_8);
+                    org.eclipse.ui.ide.IDE.openEditorOnFileStore(getSite().getPage(),
+                            org.eclipse.core.filesystem.EFS.getLocalFileSystem().getStore(tmp.toFile().toURI()));
+                } catch (Exception ex) {
+                    addInfoCard("Exported Markdown", md);
+                }
+                return true;
+            }
+            case "/changes" -> {
+                sendActualPrompt("#changes Review current git changes and pending edits for bugs, security, and Clean Core compliance. " + rest);
+                return true;
+            }
+            case "/problems" -> {
+                sendActualPrompt("#problems Inspect and fix current workspace/editor errors. " + rest);
+                return true;
+            }
+            case "/commit" -> {
+                try {
+                    java.nio.file.Path ws = workspaceRootPath();
+                    String diff = com.abapkit.core.LocalWorkspaceTools.gitStatus(ws, java.util.Map.of("include_diff", true));
+                    sendActualPrompt("Write a concise Conventional Commit message for this diff:\n```diff\n" + diff + "\n```");
+                } catch (Exception ex) {
+                    addAssistantCard("Error", "Could not read git diff: " + ex.getMessage(), true);
+                }
                 return true;
             }
             case "/queue" -> {
@@ -1958,6 +2030,67 @@ public class ChatView extends ViewPart {
         orchestrator.setAtcAutoCheck(store.getBoolean(PreferenceConstants.ATC_AUTO_CHECK));
         orchestrator.setCleanCoreEnabled(store.getBoolean(PreferenceConstants.CLEAN_CORE_ENABLED));
         orchestrator.setApprovalHandler(this::requestUserApproval);
+        orchestrator.setOnTodosUpdate(items -> Display.getDefault().asyncExec(() -> {
+            StringBuilder sb = new StringBuilder();
+            for (var it : items) {
+                String st = String.valueOf(it.getOrDefault("status", "not-started"));
+                String icon = "completed".equals(st) ? "☑ " : "in-progress".equals(st) ? "◐ " : "☐ ";
+                sb.append(icon).append(it.getOrDefault("title", "")).append('\n');
+            }
+            addInfoCard("Tasks Checklist", sb.toString().trim());
+        }));
+        orchestrator.setOnPlanCreated(plan -> Display.getDefault().asyncExec(() -> {
+            String title = String.valueOf(plan.getOrDefault("title", "Implementation Plan"));
+            StringBuilder sb = new StringBuilder();
+            if (plan.get("summary") != null) sb.append(plan.get("summary")).append("\n\n");
+            if (plan.get("steps") instanceof List<?> st) {
+                int i = 1;
+                for (Object s : st) sb.append(i++).append(". ").append(s).append('\n');
+            }
+            addInfoCard("Plan: " + title + "  (Switch to Agent mode to execute)", sb.toString().trim());
+        }));
+        orchestrator.setOnWorkflowDiagram(spec -> Display.getDefault().asyncExec(() ->
+                new WorkflowSvgDialog(getSite().getShell(), spec).open()));
+        orchestrator.setOnSwitchMode(m -> Display.getDefault().asyncExec(() -> {
+            for (ChatMode cm : ChatMode.values()) {
+                if (cm.label().equalsIgnoreCase(m) || cm.name().equalsIgnoreCase(m)) {
+                    if (modePicker != null && !modePicker.isDisposed()) modePicker.select(cm.ordinal());
+                    orchestrator.setChatMode(cm);
+                    Activator.getDefault().setDefaultChatMode(cm);
+                    break;
+                }
+            }
+        }));
+        orchestrator.setOnAskQuestions(qs -> {
+            java.util.concurrent.CompletableFuture<java.util.Map<String, String>> cf = new java.util.concurrent.CompletableFuture<>();
+            Display.getDefault().asyncExec(() -> {
+                java.util.Map<String, String> ans = new java.util.LinkedHashMap<>();
+                for (var q : qs) {
+                    String qId = String.valueOf(q.getOrDefault("id", "q"));
+                    String qText = String.valueOf(q.getOrDefault("question", "Question"));
+                    org.eclipse.jface.dialogs.InputDialog dlg = new org.eclipse.jface.dialogs.InputDialog(
+                            getSite().getShell(), "AbapKit AI — Clarifying Question", qText, "", null);
+                    if (dlg.open() == org.eclipse.jface.window.Window.OK) ans.put(qId, dlg.getValue());
+                }
+                cf.complete(ans);
+            });
+            try { return cf.get(); } catch (Exception ex) { return java.util.Map.of(); }
+        });
+        var parsedPrompt = com.abapkit.core.ContextReferenceResolver.parse(rawPrompt);
+        orchestrator.setActiveParticipant(parsedPrompt.participant());
+        var studioSnap = com.abapkit.core.CustomizationsManager.loadWorkspace(workspaceRootPath());
+        EditorBridge.ActiveEditorInfo edCtx = parsedPrompt.references().isEmpty() ? null : EditorBridge.inspectActiveEditor();
+        String gitDiffForRef = "";
+        if (parsedPrompt.references().stream().anyMatch(r -> "changes".equals(r.kind())) && workspaceRootPath() != null) {
+            try { gitDiffForRef = com.abapkit.core.LocalWorkspaceTools.gitStatus(workspaceRootPath(), java.util.Map.of("include_diff", true)); } catch (Exception ignored) {}
+        }
+        var refBlocks = com.abapkit.core.ContextReferenceResolver.resolveBlocks(
+                parsedPrompt, workspaceRootPath(), studioSnap,
+                edCtx == null ? "" : edCtx.content(), edCtx == null ? "" : edCtx.content(), "", gitDiffForRef);
+        if (!refBlocks.isEmpty()) {
+            fullPrompt.insert(0, String.join("\n\n", refBlocks) + "\n\n");
+            addActivityChip("Resolved " + refBlocks.size() + " #reference(s)");
+        }
         if (modePicker != null && !modePicker.isDisposed()) {
             ChatMode selectedMode = ChatMode.values()[Math.max(0, modePicker.getSelectionIndex())];
             SapSystemProfile activeSys = Activator.getDefault().getActiveSapSystem();

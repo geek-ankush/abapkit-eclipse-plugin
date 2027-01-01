@@ -1,13 +1,15 @@
 Manifest-Version: 1.0
 Bundle-ManifestVersion: 2
-Bundle-Name: AbapKit AI - SAP Development Assistant (BYOK)
+Bundle-Name: AbapKit AI - SAP Development Assistant & Studio (BYOK)
 Bundle-SymbolicName: com.abapkit.eclipse.ai;singleton:=true
-Bundle-Version: 1.1.0.qualifier
+Bundle-Version: 0.0.1.qualifier
 Bundle-Activator: com.abapkit.eclipse.ai.Activator
 Bundle-Vendor: AbapKit Local
 Require-Bundle: org.eclipse.ui,
+ org.eclipse.ui.ide,
  org.eclipse.core.runtime,
  org.eclipse.core.resources,
+ org.eclipse.core.filesystem,
  org.eclipse.core.jobs,
  org.eclipse.jface.text,
  org.eclipse.ui.editors,

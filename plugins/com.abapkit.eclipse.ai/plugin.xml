@@ -16,6 +16,22 @@
             restorable="true"
             allowMultiple="false">
       </view>
+      <view
+            id="com.abapkit.eclipse.ai.ui.AgentChangesView"
+            name="AbapKit Agent Changes"
+            category="com.abapkit.eclipse.ai.category"
+            class="com.abapkit.eclipse.ai.ui.AgentChangesView"
+            restorable="true"
+            allowMultiple="false">
+      </view>
+      <view
+            id="com.abapkit.eclipse.ai.ui.StudioView"
+            name="AbapKit Studio (Agents, Skills &amp; Prompts)"
+            category="com.abapkit.eclipse.ai.category"
+            class="com.abapkit.eclipse.ai.ui.StudioView"
+            restorable="true"
+            allowMultiple="false">
+      </view>
    </extension>
 
    <!-- Dock ChatView on the right side like VS Code Copilot Chat -->
@@ -29,6 +45,8 @@
                visible="true"
                minimized="false"/>
          <viewShortcut id="com.abapkit.eclipse.ai.ui.ChatView"/>
+         <viewShortcut id="com.abapkit.eclipse.ai.ui.AgentChangesView"/>
+         <viewShortcut id="com.abapkit.eclipse.ai.ui.StudioView"/>
       </perspectiveExtension>
       <perspectiveExtension targetID="org.eclipse.jdt.ui.JavaPerspective">
          <view
@@ -39,9 +57,13 @@
                visible="true"
                minimized="false"/>
          <viewShortcut id="com.abapkit.eclipse.ai.ui.ChatView"/>
+         <viewShortcut id="com.abapkit.eclipse.ai.ui.AgentChangesView"/>
+         <viewShortcut id="com.abapkit.eclipse.ai.ui.StudioView"/>
       </perspectiveExtension>
       <perspectiveExtension targetID="*">
          <viewShortcut id="com.abapkit.eclipse.ai.ui.ChatView"/>
+         <viewShortcut id="com.abapkit.eclipse.ai.ui.AgentChangesView"/>
+         <viewShortcut id="com.abapkit.eclipse.ai.ui.StudioView"/>
       </perspectiveExtension>
    </extension>
 
@@ -75,50 +97,33 @@
             id="com.abapkit.eclipse.ai.commands.category"
             name="AbapKit AI">
       </category>
-      <command
-            id="com.abapkit.eclipse.ai.commands.openChat"
-            name="Open AbapKit AI Chat"
-            categoryId="com.abapkit.eclipse.ai.commands.category"/>
-      <command
-            id="com.abapkit.eclipse.ai.commands.explainCode"
-            name="Explain Selected Code"
-            categoryId="com.abapkit.eclipse.ai.commands.category"/>
-      <command
-            id="com.abapkit.eclipse.ai.commands.fixCode"
-            name="Fix Selected Code"
-            categoryId="com.abapkit.eclipse.ai.commands.category"/>
-      <command
-            id="com.abapkit.eclipse.ai.commands.reviewCode"
-            name="Review Selected Code"
-            categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command id="com.abapkit.eclipse.ai.commands.openChat" name="Open AbapKit AI Chat" categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command id="com.abapkit.eclipse.ai.commands.inlineChat" name="Inline Chat (Edit Selection)" categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command id="com.abapkit.eclipse.ai.commands.explainCode" name="Explain Selected Code" categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command id="com.abapkit.eclipse.ai.commands.fixCode" name="Fix Selected Code" categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command id="com.abapkit.eclipse.ai.commands.reviewCode" name="Review Selected Code" categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command id="com.abapkit.eclipse.ai.commands.visualizeWorkflow" name="Visualize Workflow (SVG)" categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command id="com.abapkit.eclipse.ai.commands.diagnosticsReport" name="Session Diagnostic Report" categoryId="com.abapkit.eclipse.ai.commands.category"/>
+      <command id="com.abapkit.eclipse.ai.commands.generateCommitMessage" name="Generate Git Commit Message" categoryId="com.abapkit.eclipse.ai.commands.category"/>
    </extension>
 
    <!-- Handlers -->
    <extension point="org.eclipse.ui.handlers">
-      <handler
-            commandId="com.abapkit.eclipse.ai.commands.openChat"
-            class="com.abapkit.eclipse.ai.handlers.OpenChatHandler"/>
-      <handler
-            commandId="com.abapkit.eclipse.ai.commands.explainCode"
-            class="com.abapkit.eclipse.ai.handlers.ExplainCodeHandler"/>
-      <handler
-            commandId="com.abapkit.eclipse.ai.commands.fixCode"
-            class="com.abapkit.eclipse.ai.handlers.FixCodeHandler"/>
-      <handler
-            commandId="com.abapkit.eclipse.ai.commands.reviewCode"
-            class="com.abapkit.eclipse.ai.handlers.ReviewCodeHandler"/>
+      <handler commandId="com.abapkit.eclipse.ai.commands.openChat" class="com.abapkit.eclipse.ai.handlers.OpenChatHandler"/>
+      <handler commandId="com.abapkit.eclipse.ai.commands.inlineChat" class="com.abapkit.eclipse.ai.handlers.InlineChatHandler"/>
+      <handler commandId="com.abapkit.eclipse.ai.commands.explainCode" class="com.abapkit.eclipse.ai.handlers.ExplainCodeHandler"/>
+      <handler commandId="com.abapkit.eclipse.ai.commands.fixCode" class="com.abapkit.eclipse.ai.handlers.FixCodeHandler"/>
+      <handler commandId="com.abapkit.eclipse.ai.commands.reviewCode" class="com.abapkit.eclipse.ai.handlers.ReviewCodeHandler"/>
+      <handler commandId="com.abapkit.eclipse.ai.commands.visualizeWorkflow" class="com.abapkit.eclipse.ai.handlers.StudioActionHandlers$VisualizeWorkflowHandler"/>
+      <handler commandId="com.abapkit.eclipse.ai.commands.diagnosticsReport" class="com.abapkit.eclipse.ai.handlers.StudioActionHandlers$DiagnosticsReportHandler"/>
+      <handler commandId="com.abapkit.eclipse.ai.commands.generateCommitMessage" class="com.abapkit.eclipse.ai.handlers.StudioActionHandlers$GenerateCommitMessageHandler"/>
    </extension>
 
    <!-- Key Bindings (avoiding SAP ADT Ctrl+Shift+A and Eclipse Ctrl+Shift+E) -->
    <extension point="org.eclipse.ui.bindings">
-      <key
-            commandId="com.abapkit.eclipse.ai.commands.openChat"
-            schemeId="org.eclipse.ui.defaultAcceleratorConfiguration"
-            sequence="Ctrl+Alt+K"/>
-      <key
-            commandId="com.abapkit.eclipse.ai.commands.explainCode"
-            schemeId="org.eclipse.ui.defaultAcceleratorConfiguration"
-            sequence="Ctrl+Alt+X"/>
+      <key commandId="com.abapkit.eclipse.ai.commands.openChat" schemeId="org.eclipse.ui.defaultAcceleratorConfiguration" sequence="Ctrl+Alt+K"/>
+      <key commandId="com.abapkit.eclipse.ai.commands.inlineChat" schemeId="org.eclipse.ui.defaultAcceleratorConfiguration" sequence="Ctrl+Alt+I"/>
+      <key commandId="com.abapkit.eclipse.ai.commands.explainCode" schemeId="org.eclipse.ui.defaultAcceleratorConfiguration" sequence="Ctrl+Alt+X"/>
    </extension>
 
    <!-- Menus -->
@@ -126,15 +131,21 @@
       <menuContribution allPopups="false" locationURI="menu:org.eclipse.ui.main.menu">
          <menu id="com.abapkit.eclipse.ai.menu" label="AbapKit AI" mnemonic="A">
             <command commandId="com.abapkit.eclipse.ai.commands.openChat" label="Open Chat" style="push"/>
+            <command commandId="com.abapkit.eclipse.ai.commands.inlineChat" label="Inline Chat (Edit Selection)..." style="push"/>
             <separator name="sep1" visible="true"/>
             <command commandId="com.abapkit.eclipse.ai.commands.explainCode" label="Explain Selected Code" style="push"/>
             <command commandId="com.abapkit.eclipse.ai.commands.fixCode" label="Fix Selected Code" style="push"/>
             <command commandId="com.abapkit.eclipse.ai.commands.reviewCode" label="Review Selected Code" style="push"/>
+            <separator name="sep2" visible="true"/>
+            <command commandId="com.abapkit.eclipse.ai.commands.generateCommitMessage" label="Generate Git Commit Message" style="push"/>
+            <command commandId="com.abapkit.eclipse.ai.commands.visualizeWorkflow" label="Visualize Workflow Trace (SVG)" style="push"/>
+            <command commandId="com.abapkit.eclipse.ai.commands.diagnosticsReport" label="Show Session Diagnostic Report" style="push"/>
          </menu>
       </menuContribution>
 
       <menuContribution allPopups="false" locationURI="popup:org.eclipse.ui.popup.any?after=additions">
          <menu id="com.abapkit.eclipse.ai.popup" label="AbapKit AI">
+            <command commandId="com.abapkit.eclipse.ai.commands.inlineChat" label="Inline Chat (Edit)..." style="push"/>
             <command commandId="com.abapkit.eclipse.ai.commands.explainCode" label="Explain Code" style="push"/>
             <command commandId="com.abapkit.eclipse.ai.commands.fixCode" label="Fix Code" style="push"/>
             <command commandId="com.abapkit.eclipse.ai.commands.reviewCode" label="Review Code" style="push"/>

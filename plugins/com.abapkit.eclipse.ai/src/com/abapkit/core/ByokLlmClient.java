@@ -617,14 +617,26 @@ public final class ByokLlmClient {
     }
 
     @SuppressWarnings("unchecked")
-    private static Object sanitizeGeminiSchema(Object node) {
+    public static Object sanitizeGeminiSchema(Object node) {
         if (node instanceof Map<?, ?> map) {
             Map<String, Object> clean = new LinkedHashMap<>();
             for (Map.Entry<?, ?> e : map.entrySet()) {
                 String k = String.valueOf(e.getKey());
                 if ("additionalProperties".equals(k) || "$schema".equals(k)
                         || "default".equals(k) || "pattern".equals(k)
-                        || "examples".equals(k)) {
+                        || "examples".equals(k) || "$defs".equals(k)
+                        || "definitions".equals(k) || "title".equals(k)) {
+                    continue;
+                }
+                if ("type".equals(k) && e.getValue() instanceof List<?> typeList) {
+                    Object nonNull = null;
+                    boolean nullable = false;
+                    for (Object t : typeList) {
+                        if ("null".equals(String.valueOf(t))) nullable = true;
+                        else if (nonNull == null) nonNull = t;
+                    }
+                    clean.put("type", nonNull == null ? "string" : nonNull);
+                    if (nullable) clean.put("nullable", true);
                     continue;
                 }
                 clean.put(k, sanitizeGeminiSchema(e.getValue()));
@@ -637,6 +649,26 @@ public final class ByokLlmClient {
             return clean;
         }
         return node;
+    }
+
+    /** Extracts inline &lt;think&gt;...&lt;/think&gt; reasoning blocks into [text, thinking]. */
+    public static String[] parseInlineThinkTags(String raw) {
+        if (raw == null || !raw.toLowerCase().contains("<think>")) {
+            return new String[]{raw == null ? "" : raw, ""};
+        }
+        StringBuilder think = new StringBuilder();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?is)<think>([\\s\\S]*?)</think>").matcher(raw);
+        StringBuffer out = new StringBuffer();
+        while (m.find()) {
+            String t = m.group(1).trim();
+            if (!t.isEmpty()) {
+                if (!think.isEmpty()) think.append("\n\n");
+                think.append(t);
+            }
+            m.appendReplacement(out, "");
+        }
+        m.appendTail(out);
+        return new String[]{out.toString().trim(), think.toString()};
     }
 
     private Map<String, Object> executeJson(HttpRequest req, String providerLabel)

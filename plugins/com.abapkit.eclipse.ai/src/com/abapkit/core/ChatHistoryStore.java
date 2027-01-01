@@ -9,12 +9,15 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 /**
- * Persists and reloads chat transcripts as JSON files under ~/.abapkit/history/.
- * Zero external dependencies so it works in headless CoreSelfTest and inside Eclipse.
+ * Persists and reloads chat transcripts under ~/.abapkit/history/.
+ * Supports search, fork/duplicate, Markdown export, and redacted diagnostic reports
+ * (inspired by microsoft/vscode-copilotstudio's Session Info / Report Issue).
  */
 public final class ChatHistoryStore {
     public record StoredMessage(String role, String text, String modelLabel) {
@@ -111,21 +114,42 @@ public final class ChatHistoryStore {
     public SessionRecord load(String id) throws IOException {
         Path file = dir.resolve(sanitizeId(id) + ".json");
         if (!Files.exists(file)) return null;
-        String raw = Files.readString(file, StandardCharsets.UTF_8);
-        return SessionRecord.fromMap(Json.parseObject(raw));
+        return SessionRecord.fromMap(Json.parseObject(Files.readString(file, StandardCharsets.UTF_8)));
+    }
+
+    public SessionRecord fork(String id) throws IOException {
+        SessionRecord orig = load(id);
+        if (orig == null) return null;
+        String newId = "sess-" + UUID.randomUUID().toString().substring(0, 8);
+        SessionRecord forked = new SessionRecord(
+                newId,
+                orig.title() + " (Fork)",
+                Instant.now().toEpochMilli(),
+                orig.mode(),
+                orig.sapSystem(),
+                new ArrayList<>(orig.messages())
+        );
+        save(forked);
+        return forked;
     }
 
     public List<SessionRecord> listRecent(int maxCount) {
+        return search("", maxCount);
+    }
+
+    public List<SessionRecord> search(String query, int maxCount) {
         if (!Files.exists(dir)) return List.of();
+        String q = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         List<SessionRecord> out = new ArrayList<>();
         try (Stream<Path> files = Files.list(dir)) {
             files.filter(p -> p.getFileName().toString().endsWith(".json")).forEach(p -> {
                 try {
-                    String raw = Files.readString(p, StandardCharsets.UTF_8);
-                    out.add(SessionRecord.fromMap(Json.parseObject(raw)));
-                } catch (Exception ignored) {
-                    // Skip corrupt history entry
-                }
+                    SessionRecord rec = SessionRecord.fromMap(Json.parseObject(Files.readString(p, StandardCharsets.UTF_8)));
+                    if (q.isEmpty() || rec.title().toLowerCase(Locale.ROOT).contains(q)
+                            || rec.messages().stream().anyMatch(m -> m.text().toLowerCase(Locale.ROOT).contains(q))) {
+                        out.add(rec);
+                    }
+                } catch (Exception ignored) {}
             });
         } catch (IOException ignored) {
             return List.of();
@@ -134,27 +158,77 @@ public final class ChatHistoryStore {
         return out.size() > maxCount ? out.subList(0, maxCount) : out;
     }
 
-    public void delete(String id) {
-        try {
-            Files.deleteIfExists(dir.resolve(sanitizeId(id) + ".json"));
-        } catch (IOException ignored) {
-            // Best-effort cleanup
+    public static String exportMarkdown(SessionRecord rec) {
+        if (rec == null) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.append("# ").append(rec.title()).append("\n\n");
+        sb.append("- **Session ID:** `").append(rec.id()).append("`\n");
+        sb.append("- **Mode:** ").append(rec.mode()).append('\n');
+        if (rec.sapSystem() != null && !rec.sapSystem().isBlank()) {
+            sb.append("- **SAP System:** ").append(rec.sapSystem()).append('\n');
         }
+        sb.append("- **Updated:** ").append(Instant.ofEpochMilli(rec.updatedAtEpochMs())).append("\n\n---\n\n");
+        for (StoredMessage msg : rec.messages()) {
+            String header = "user".equals(msg.role()) ? "You" : ("AbapKit AI" + (msg.modelLabel().isBlank() ? "" : " · " + msg.modelLabel()));
+            sb.append("## ").append(header).append("\n\n").append(msg.text()).append("\n\n");
+        }
+        return sb.toString();
+    }
+
+    /** Redacted diagnostic session report (zero credentials, inspired by vscode-copilotstudio). */
+    public static String buildDiagnosticReport(
+            String sessionId,
+            String version,
+            String provider,
+            String model,
+            String mode,
+            int toolCount,
+            SessionTelemetry telemetry,
+            int contextTokens,
+            List<WorkflowSvgRenderer.TraceEvent> trace,
+            List<String> recentErrors
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("# AbapKit AI (Eclipse) — Diagnostic Session Report\n\n");
+        sb.append("*(No API keys, passwords, or SAP credentials are included.)*\n\n");
+        sb.append("- **Session ID:** `").append(sessionId == null ? "active" : sessionId).append("`\n");
+        sb.append("- **Plugin Version:** `").append(version == null ? "2.0.0" : version).append("`\n");
+        sb.append("- **Provider / Model:** `").append(provider).append("` / `").append(model).append("`\n");
+        sb.append("- **Mode:** `").append(mode).append("`\n");
+        sb.append("- **Tools Loaded:** ").append(toolCount).append('\n');
+        if (telemetry != null) {
+            sb.append("\n## Telemetry\n```\n").append(telemetry.formatSummary(contextTokens)).append("\n```\n");
+        }
+        if (recentErrors != null && !recentErrors.isEmpty()) {
+            sb.append("\n## Recent Errors\n");
+            for (int i = Math.max(0, recentErrors.size() - 10); i < recentErrors.size(); i++) {
+                sb.append("- ").append(recentErrors.get(i)).append('\n');
+            }
+        }
+        if (trace != null && !trace.isEmpty()) {
+            sb.append("\n## Recent Trace Events\n");
+            for (int i = Math.max(0, trace.size() - 20); i < trace.size(); i++) {
+                var ev = trace.get(i);
+                sb.append("- `").append(Instant.ofEpochMilli(ev.timestampMs())).append("` [").append(ev.kind()).append("] **")
+                        .append(ev.name()).append("**");
+                if (ev.durationMs() > 0) sb.append(" (").append(ev.durationMs()).append("ms)");
+                sb.append(": ").append(ev.detail()).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    public void delete(String id) {
+        try { Files.deleteIfExists(dir.resolve(sanitizeId(id) + ".json")); } catch (IOException ignored) {}
     }
 
     public void deleteAll() {
         if (!Files.exists(dir)) return;
         try (Stream<Path> files = Files.list(dir)) {
             files.filter(p -> p.getFileName().toString().endsWith(".json")).forEach(p -> {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException ignored) {
-                    // Best-effort cleanup
-                }
+                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
             });
-        } catch (IOException ignored) {
-            // Best-effort cleanup
-        }
+        } catch (IOException ignored) {}
     }
 
     private static String sanitizeId(String id) {

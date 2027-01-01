@@ -56,10 +56,40 @@ public final class ModelCatalogService {
         if (key.startsWith("gsk_")) {
             return new DetectedProvider(LlmProvider.OPENAI_COMPATIBLE, "https://api.groq.com/openai/v1", "Groq");
         }
+        if (key.startsWith("xai-")) {
+            return new DetectedProvider(LlmProvider.OPENAI_COMPATIBLE, "https://api.x.ai/v1", "xAI Grok");
+        }
         if (key.startsWith("sk-")) {
             return new DetectedProvider(LlmProvider.OPENAI_COMPATIBLE, "https://api.openai.com/v1", "OpenAI");
         }
         return null;
+    }
+
+    public record ProviderPreset(String id, String label, LlmProvider provider, String baseUrl, boolean requiresKey) {}
+
+    public static List<ProviderPreset> providerPresets() {
+        return List.of(
+                new ProviderPreset("anthropic", "Anthropic Claude", LlmProvider.ANTHROPIC, "https://api.anthropic.com", true),
+                new ProviderPreset("gemini", "Google Gemini", LlmProvider.GEMINI, "https://generativelanguage.googleapis.com", true),
+                new ProviderPreset("openai", "OpenAI", LlmProvider.OPENAI_COMPATIBLE, "https://api.openai.com/v1", true),
+                new ProviderPreset("openrouter", "OpenRouter", LlmProvider.OPENAI_COMPATIBLE, "https://openrouter.ai/api/v1", true),
+                new ProviderPreset("groq", "Groq", LlmProvider.OPENAI_COMPATIBLE, "https://api.groq.com/openai/v1", true),
+                new ProviderPreset("xai", "xAI Grok", LlmProvider.OPENAI_COMPATIBLE, "https://api.x.ai/v1", true),
+                new ProviderPreset("azure", "Azure OpenAI", LlmProvider.OPENAI_COMPATIBLE, "https://<resource>.openai.azure.com/openai/deployments/<deployment>", true),
+                new ProviderPreset("ollama", "Ollama (Local)", LlmProvider.OPENAI_COMPATIBLE, "http://localhost:11434/v1", false),
+                new ProviderPreset("custom", "Custom OpenAI-Compatible", LlmProvider.OPENAI_COMPATIBLE, "http://localhost:8000/v1", false)
+        );
+    }
+
+    public static int estimateContextWindow(String modelId) {
+        String m = modelId == null ? "" : modelId.toLowerCase(Locale.ROOT);
+        if (m.contains("gemini-2.5") || m.contains("gemini-2.0") || m.contains("gemini-1.5-pro")) return 1_000_000;
+        if (m.contains("gemini")) return 256_000;
+        if (m.contains("claude")) return 200_000;
+        if (m.contains("gpt-4.1") || m.contains("gpt-5")) return 400_000;
+        if (m.contains("grok")) return 131_072;
+        if (m.contains("llama") || m.contains("qwen") || m.contains("deepseek")) return 65_536;
+        return 128_000;
     }
 
     public static Tier classifyTier(String modelId) {

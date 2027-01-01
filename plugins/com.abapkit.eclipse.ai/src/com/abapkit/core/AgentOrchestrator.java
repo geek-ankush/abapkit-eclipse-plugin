@@ -91,7 +91,36 @@ public final class AgentOrchestrator {
     private volatile boolean cleanCoreEnabled = true;
     private volatile java.nio.file.Path workspaceRoot;
     private CheckpointStore checkpointStore = new CheckpointStore();
+    private ChangeManager changeManager = new ChangeManager();
+    private volatile CustomizationsManager.AgentDefinition activeAgent;
+    private volatile boolean hooksEnabled = true;
+    private volatile boolean applyLocalEditsImmediately = true;
+    private volatile Consumer<String> onThinkingDelta;
+    private volatile Consumer<List<Map<String, Object>>> onTodosUpdate;
+    private volatile Consumer<Map<String, Object>> onPlanCreated;
+    private volatile Consumer<WorkflowSvgRenderer.WorkflowSpec> onWorkflowDiagram;
+    private volatile java.util.function.Function<List<Map<String, Object>>, Map<String, String>> onAskQuestions;
+    private volatile Consumer<String> onSwitchMode;
+    private volatile String activeParticipant;
     private final SessionTelemetry telemetry = new SessionTelemetry();
+    private final java.util.concurrent.ConcurrentHashMap<String, Integer> toolFailCounts = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Set<String> recentErrors = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    public ChangeManager getChangeManager() { return changeManager; }
+    public void setChangeManager(ChangeManager cm) { if (cm != null) this.changeManager = cm; }
+    public void setActiveAgent(CustomizationsManager.AgentDefinition ag) { this.activeAgent = ag; }
+    public CustomizationsManager.AgentDefinition getActiveAgent() { return activeAgent; }
+    public void setHooksEnabled(boolean enabled) { this.hooksEnabled = enabled; }
+    public void setApplyLocalEditsImmediately(boolean auto) { this.applyLocalEditsImmediately = auto; }
+    public void setOnThinkingDelta(Consumer<String> cb) { this.onThinkingDelta = cb; }
+    public void setOnTodosUpdate(Consumer<List<Map<String, Object>>> cb) { this.onTodosUpdate = cb; }
+    public void setOnPlanCreated(Consumer<Map<String, Object>> cb) { this.onPlanCreated = cb; }
+    public void setOnWorkflowDiagram(Consumer<WorkflowSvgRenderer.WorkflowSpec> cb) { this.onWorkflowDiagram = cb; }
+    public void setOnAskQuestions(java.util.function.Function<List<Map<String, Object>>, Map<String, String>> fn) { this.onAskQuestions = fn; }
+    public void setOnSwitchMode(Consumer<String> cb) { this.onSwitchMode = cb; }
+    public void setActiveParticipant(String participant) { this.activeParticipant = participant; }
+    public List<String> getRecentErrors() { return new ArrayList<>(recentErrors); }
+    public String getLastSystemPrompt() { return effectiveSystemPrompt(); }
     private List<McpTool> cachedMcpTools;
     private List<McpTool> advertisedTools;
     private ModelRouter.RoutingDecision lastDecision;
@@ -232,6 +261,15 @@ public final class AgentOrchestrator {
             sb.append("\n\nConfirmed target package for this session: ").append(sessionConfirmedPackage)
                     .append(". ALWAYS use this exact package for all related objects unless the user explicitly asks to change it.\n");
         }
+        if (activeAgent != null && activeAgent.instructions() != null && !activeAgent.instructions().isBlank()) {
+            sb.append("\n\n### Active Agent: ").append(activeAgent.name()).append('\n').append(activeAgent.instructions()).append('\n');
+        }
+        if (chatMode == PermissionPolicy.ChatMode.PLAN) {
+            sb.append("\n\nMODE: PLAN (Read-Only Planning). Research first, call AskQuestions if anything is ambiguous, then call update_plan / CreatePlan with a clear dependency-ordered implementation plan. Do NOT modify SAP objects or workspace files.\n");
+        }
+        if (activeParticipant != null && !activeParticipant.isBlank()) {
+            sb.append("\n\nActive participant focus: @").append(activeParticipant).append('\n');
+        }
         String projectRules = ProjectRulesLoader.loadRules(workspaceRoot);
         if (!projectRules.isBlank()) {
             sb.append("\n\n").append(projectRules).append('\n');
@@ -340,6 +378,11 @@ public final class AgentOrchestrator {
             throws IOException, InterruptedException {
         cancelled.set(false);
         long turnStartMs = System.currentTimeMillis();
+        String turnId = "turn-" + java.util.UUID.randomUUID().toString().substring(0, 8);
+        telemetry.recordTrace("prompt", "User (" + chatMode.label() + ")", 0, userPrompt);
+        if (hooksEnabled && history.isEmpty()) {
+            HookRunner.runEvent(workspaceRoot, "SessionStart", null, chatMode.label());
+        }
         repairDanglingToolCalls();
         history.add(LlmMessage.user(userPrompt));
         if (ContextCompactor.needsCompaction(history, effectiveSystemPrompt(), ContextCompactor.DEFAULT_AUTO_COMPACT_TOKENS)) {
@@ -360,7 +403,7 @@ public final class AgentOrchestrator {
             if (workspaceRoot != null) {
                 toolsForTurn.addAll(LocalWorkspaceTools.toolDefinitions());
             }
-            if (chatMode == PermissionPolicy.ChatMode.ASK) {
+            if (chatMode == PermissionPolicy.ChatMode.ASK || chatMode == PermissionPolicy.ChatMode.PLAN) {
                 List<McpTool> readOnlyOnly = new ArrayList<>();
                 for (McpTool t : toolsForTurn) {
                     if (!PermissionPolicy.isMutatingTool(t.name())) readOnlyOnly.add(t);
@@ -371,9 +414,9 @@ public final class AgentOrchestrator {
                 emit(onStatus, "Tools: " + toolsForTurn.size() + "/" + advertisedTools.size() + " selected (" + chatMode.label() + " mode)");
             }
         } else if (workspaceRoot != null && containsAny(userPrompt == null ? "" : userPrompt.toLowerCase(),
-                "workspace", "local file", "project file", "read file", "edit file", "list files", "search file")) {
+                "workspace", "local file", "project file", "read file", "edit file", "list files", "search file", "plan", "todo", "diagram", "workflow")) {
             toolsForTurn = new ArrayList<>(LocalWorkspaceTools.toolDefinitions());
-            if (chatMode == PermissionPolicy.ChatMode.ASK) {
+            if (chatMode == PermissionPolicy.ChatMode.ASK || chatMode == PermissionPolicy.ChatMode.PLAN) {
                 toolsForTurn.removeIf(t -> PermissionPolicy.isMutatingTool(t.name()));
             }
         }
@@ -527,26 +570,48 @@ public final class AgentOrchestrator {
                         );
                         telemetry.recordToolCall(tc.name(), looksLikeToolError(toolOutput));
                     } else if (LocalWorkspaceTools.isLocalTool(effectiveName)) {
-                        PermissionPolicy.Decision perm = permissionPolicy.evaluate(chatMode, effectiveName, effectiveArgs);
-                        if (perm == PermissionPolicy.Decision.DENY) {
-                            toolOutput = "BLOCKED: '" + effectiveName + "' disabled in Ask mode.";
-                            emit(onStatus, "Blocked (Ask mode): " + effectiveName);
-                        } else if (perm == PermissionPolicy.Decision.ASK_USER) {
-                            PermissionPolicy.ApprovalHandler handler = this.approvalHandler;
-                            PermissionPolicy.UserResponse choice = handler == null
-                                    ? PermissionPolicy.UserResponse.DENY
-                                    : handler.requestApproval(effectiveName, effectiveArgs, false);
-                            if (choice == PermissionPolicy.UserResponse.DENY) {
-                                toolOutput = "DENIED BY USER: '" + effectiveName + "' declined.";
-                                emit(onStatus, "Denied by user: " + effectiveName);
+                        String localOut = handleStudioOrLocalTool(effectiveName, effectiveArgs, turnId, onStatus);
+                        if (localOut != null) {
+                            toolOutput = localOut;
+                        } else {
+                            PermissionPolicy.Decision perm = permissionPolicy.evaluate(chatMode, effectiveName, effectiveArgs);
+                            if (perm == PermissionPolicy.Decision.DENY) {
+                                toolOutput = "BLOCKED: '" + effectiveName + "' disabled in " + chatMode.label() + " mode.";
+                                emit(onStatus, "Blocked (" + chatMode.label() + " mode): " + effectiveName);
+                            } else if (perm == PermissionPolicy.Decision.ASK_USER) {
+                                PermissionPolicy.ApprovalHandler handler = this.approvalHandler;
+                                PermissionPolicy.UserResponse choice = handler == null
+                                        ? PermissionPolicy.UserResponse.DENY
+                                        : handler.requestApproval(effectiveName, effectiveArgs, PermissionPolicy.isDestructiveTool(effectiveName));
+                                if (choice == PermissionPolicy.UserResponse.DENY) {
+                                    toolOutput = "DENIED BY USER: '" + effectiveName + "' declined.";
+                                    emit(onStatus, "Denied by user: " + effectiveName);
+                                } else {
+                                    if (choice == PermissionPolicy.UserResponse.ALLOW_SESSION && !PermissionPolicy.isDestructiveTool(effectiveName)) {
+                                        permissionPolicy.allowForSession(effectiveName);
+                                    } else if (choice == PermissionPolicy.UserResponse.ALLOW_ALWAYS && !PermissionPolicy.isDestructiveTool(effectiveName)) {
+                                        permissionPolicy.allowAlways(effectiveName);
+                                    }
+                                    toolOutput = LocalWorkspaceTools.handleToolCall(workspaceRoot, effectiveName, effectiveArgs,
+                                            changeManager, turnId, applyLocalEditsImmediately || chatMode == PermissionPolicy.ChatMode.AGENT_AUTO, memoryStore);
+                                }
                             } else {
-                                if (choice == PermissionPolicy.UserResponse.ALLOW_SESSION) permissionPolicy.allowForSession(effectiveName);
-                                toolOutput = LocalWorkspaceTools.handleToolCall(workspaceRoot, effectiveName, effectiveArgs);
+                                toolOutput = LocalWorkspaceTools.handleToolCall(workspaceRoot, effectiveName, effectiveArgs,
+                                        changeManager, turnId, applyLocalEditsImmediately || chatMode == PermissionPolicy.ChatMode.AGENT_AUTO, memoryStore);
+                            }
+                        }
+                        boolean isErr = looksLikeToolError(toolOutput);
+                        telemetry.recordToolCall(effectiveName, isErr);
+                        telemetry.recordTrace(isErr ? "error" : "tool_call", effectiveName, 0, toolOutput);
+                        if (isErr) {
+                            recentErrors.add(effectiveName + ": " + firstLine(toolOutput));
+                            int fc = toolFailCounts.merge(effectiveName, 1, Integer::sum);
+                            if (fc >= 2) {
+                                toolOutput += "\n[LOOP GUARD: '" + effectiveName + "' failed " + fc + " times. STOP retrying; report concisely and move on.]";
                             }
                         } else {
-                            toolOutput = LocalWorkspaceTools.handleToolCall(workspaceRoot, effectiveName, effectiveArgs);
+                            toolFailCounts.remove(effectiveName);
                         }
-                        telemetry.recordToolCall(effectiveName, looksLikeToolError(toolOutput));
                     } else {
                         PermissionPolicy.Decision perm = permissionPolicy.evaluate(chatMode, effectiveName, effectiveArgs);
                         if (perm == PermissionPolicy.Decision.DENY) {
@@ -597,15 +662,89 @@ public final class AgentOrchestrator {
         return "(Stopped after reaching max tool steps: " + maxSteps + ")";
     }
 
+    @SuppressWarnings("unchecked")
+    private String handleStudioOrLocalTool(String name, Map<String, Object> args, String turnId, Consumer<String> onStatus) {
+        if ("ManageTodoList".equals(name)) {
+            List<Map<String, Object>> items = args.get("items") instanceof List<?> l ? (List<Map<String, Object>>) l : List.of();
+            if (onTodosUpdate != null) onTodosUpdate.accept(items);
+            return "Updated task checklist (" + items.size() + " items).";
+        }
+        if ("AskQuestions".equals(name)) {
+            List<Map<String, Object>> qs = args.get("questions") instanceof List<?> l ? (List<Map<String, Object>>) l : List.of();
+            if (qs.isEmpty()) return "ERROR: No questions provided.";
+            if (onAskQuestions != null) {
+                Map<String, String> answers = onAskQuestions.apply(qs);
+                return "User answers:\n" + Json.stringify(answers == null ? Map.of() : answers);
+            }
+            return "No interactive UI available for AskQuestions; proceed with sensible defaults.";
+        }
+        if ("CreatePlan".equals(name)) {
+            if (onPlanCreated != null) onPlanCreated.accept(args);
+            String title = String.valueOf(args.getOrDefault("title", "Implementation Plan"));
+            return "Plan '" + title + "' presented to user. Wait for confirmation or Execute Plan.";
+        }
+        if ("VisualizeWorkflow".equals(name)) {
+            String title = String.valueOf(args.getOrDefault("title", "Workflow"));
+            List<WorkflowSvgRenderer.WorkflowNode> nodes = new ArrayList<>();
+            if (args.get("nodes") instanceof List<?> nl) {
+                for (Object item : nl) {
+                    if (item instanceof Map<?, ?> m) {
+                        nodes.add(new WorkflowSvgRenderer.WorkflowNode(
+                                String.valueOf(m.get("id")), String.valueOf(m.get("label")),
+                                m.get("kind") == null ? "step" : String.valueOf(m.get("kind"))));
+                    }
+                }
+            }
+            List<WorkflowSvgRenderer.WorkflowEdge> edges = new ArrayList<>();
+            if (args.get("edges") instanceof List<?> el) {
+                for (Object item : el) {
+                    if (item instanceof Map<?, ?> m) {
+                        edges.add(new WorkflowSvgRenderer.WorkflowEdge(
+                                String.valueOf(m.get("from")), String.valueOf(m.get("to")),
+                                m.get("label") == null ? null : String.valueOf(m.get("label"))));
+                    }
+                }
+            }
+            WorkflowSvgRenderer.WorkflowSpec spec = new WorkflowSvgRenderer.WorkflowSpec(title, nodes, edges);
+            if (onWorkflowDiagram != null) onWorkflowDiagram.accept(spec);
+            return "Rendered SVG workflow diagram '" + title + "' (" + nodes.size() + " nodes).";
+        }
+        if ("ToolSearch".equals(name)) {
+            String q = String.valueOf(args.getOrDefault("query", "")).toLowerCase(java.util.Locale.ROOT);
+            List<McpTool> pool = new ArrayList<>(LocalWorkspaceTools.toolDefinitions());
+            if (cachedMcpTools != null) pool.addAll(cachedMcpTools);
+            List<String> hits = new ArrayList<>();
+            for (McpTool t : pool) {
+                if (q.isEmpty() || t.name().toLowerCase(java.util.Locale.ROOT).contains(q)
+                        || t.description().toLowerCase(java.util.Locale.ROOT).contains(q)) {
+                    hits.add("- " + t.name() + ": " + firstLine(t.description()));
+                    if (hits.size() >= 15) break;
+                }
+            }
+            return hits.isEmpty() ? "No tools matched '" + q + "'." : String.join("\n", hits);
+        }
+        if ("SwitchMode".equals(name)) {
+            String m = String.valueOf(args.getOrDefault("mode", "Edit"));
+            if (onSwitchMode != null) onSwitchMode.accept(m);
+            emit(onStatus, "Mode switched -> " + m);
+            return "Switched chat mode to " + m + ".";
+        }
+        return null;
+    }
+
     private void runLifecycleHook(String phase, String toolName, Consumer<String> onStatus) {
-        if (workspaceRoot == null || toolName == null) return;
+        if (!hooksEnabled || workspaceRoot == null || toolName == null) return;
         String hookName = null;
         if ("pre".equals(phase) && toolName.startsWith("Activate")) hookName = "preActivate";
         else if ("post".equals(phase) && toolName.startsWith("Activate")) hookName = "postActivate";
         else if ("pre".equals(phase) && toolName.startsWith("Publish")) hookName = "prePublish";
-        if (hookName == null) return;
-        String out = HookRunner.runHook(workspaceRoot, hookName, toolName);
-        if (!out.isBlank()) emit(onStatus, out);
+        if (hookName != null) {
+            String out = HookRunner.runHook(workspaceRoot, hookName, toolName);
+            if (!out.isBlank()) emit(onStatus, out);
+        }
+        String evName = "pre".equals(phase) ? "PreToolUse" : "PostToolUse";
+        HookRunner.HookOutcome outcome = HookRunner.runEvent(workspaceRoot, evName, toolName, toolName);
+        for (String m : outcome.messages()) emit(onStatus, "[" + evName + "] " + m);
     }
 
     private void rememberConfirmedPackage(String toolName, Map<String, Object> args) {

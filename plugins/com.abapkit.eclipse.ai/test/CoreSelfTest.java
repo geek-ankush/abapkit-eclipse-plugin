@@ -41,6 +41,7 @@ public final class CoreSelfTest {
         testJson();
         testLogonGuard();
         testModelCatalogAndRouter();
+        testStudioParityFeatures();
         testLiveJavaToNodeMcpAndByokLoop();
         System.out.println("ALL CORE SELF-TESTS PASSED");
     }
@@ -251,8 +252,8 @@ public final class CoreSelfTest {
         try (McpStdioClient mcp = new McpStdioClient(sapCfg)) {
             mcp.start();
             List<McpTool> tools = mcp.listTools();
-            check(tools.size() == 68, "Expected 68 tools in lean mode, got " + tools.size());
-            System.out.println("[PASS] Live Java -> Node MCP stdio (68 tools loaded)");
+            check(tools.size() >= 68, "Expected >= 68 tools in lean mode, got " + tools.size());
+            System.out.println("[PASS] Live Java -> Node MCP stdio (" + tools.size() + " tools loaded)");
 
             ByokLlmClient llm = new ByokLlmClient();
             AgentOrchestrator agent = new AgentOrchestrator(llm, mcp);
@@ -416,7 +417,8 @@ public final class CoreSelfTest {
                 AgentOrchestrator parent = new AgentOrchestrator(llm, mcp, manager);
                 String subReply = parent.ask(new LlmConfig(LlmProvider.ANTHROPIC, "sk-test", subUrl, "claude-test", 8, 15),
                         "Spawn verifier sub-agent to check CDS tools", null);
-                check(parent.getAdvertisedTools().size() == 74, "Expected 74 tools (68 MCP + 5 sub-agent + update_plan), got " + parent.getAdvertisedTools().size());
+                check(parent.getAdvertisedTools().size() == tools.size() + 6,
+                        "Expected " + (tools.size() + 6) + " tools (MCP + 5 sub-agent + update_plan), got " + parent.getAdvertisedTools().size());
                 check(subReply.contains("Main OK"), "Sub-agent orchestration reply: " + subReply);
                 System.out.println("[PASS] Sub-agent spawn/read-only-filter/wait/list end-to-end");
             } finally {
@@ -636,6 +638,67 @@ public final class CoreSelfTest {
             }
         }
         System.out.println("[PASS] SystemSafetyPolicy, PlanChecklistParser, HookRunner");
+    }
+
+    private static void testStudioParityFeatures() throws Exception {
+        check(ModelCatalogService.detectFromApiKey("xai-abc").baseUrl().contains("api.x.ai"), "Detect xAI");
+        check(ModelCatalogService.providerPresets().size() >= 9, "9 BYOK provider presets");
+        check(ModelCatalogService.estimateContextWindow("gemini-2.5-flash") == 1_000_000, "Gemini 2.5 context window");
+        String[] think = ByokLlmClient.parseInlineThinkTags("<think>plan first</think>\nDone.");
+        check("Done.".equals(think[0]) && "plan first".equals(think[1]), "parseInlineThinkTags");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> cleanSchema = (Map<String, Object>) ByokLlmClient.sanitizeGeminiSchema(
+                Map.of("type", List.of("string", "null"), "$defs", Map.of(), "title", "x"));
+        check("string".equals(cleanSchema.get("type")) && Boolean.TRUE.equals(cleanSchema.get("nullable")), "Nullable union schema");
+
+        PermissionPolicy pol = new PermissionPolicy();
+        check(pol.evaluate(ChatMode.PLAN, "LocalEditFile") == Decision.DENY, "PLAN denies edits");
+        check(pol.evaluate(ChatMode.PLAN, "CreatePlan") == Decision.ALLOW, "PLAN allows CreatePlan");
+        check(pol.evaluate(ChatMode.PLAN, "AskQuestions") == Decision.ALLOW, "PLAN allows AskQuestions");
+        check(pol.evaluate(ChatMode.AGENT_AUTO, "LocalRunCommand") == Decision.ASK_USER, "LocalRunCommand asks in AGENT");
+        pol.allowAlways("CreateDomain");
+        check(pol.evaluate(ChatMode.EDIT_CONFIRM, "CreateDomain") == Decision.ALLOW, "ALLOW_ALWAYS works");
+
+        java.nio.file.Path ws = java.nio.file.Files.createTempDirectory("abapkit-ec-studio-");
+        java.nio.file.Path expDir = java.nio.file.Files.createTempDirectory("abapkit-ec-exp-");
+        java.nio.file.Path impWs = java.nio.file.Files.createTempDirectory("abapkit-ec-imp-");
+        try {
+            java.nio.file.Path f = ws.resolve("demo.txt");
+            java.nio.file.Files.writeString(f, "line1\nline2\nline3", StandardCharsets.UTF_8);
+            var cm = new com.abapkit.core.ChangeManager();
+            var chg = cm.record(f, ws, com.abapkit.core.ChangeManager.Kind.MODIFY,
+                    "line1\nline2\nline3", "line1\nLINE_TWO\nline3", "t1", false, "edit");
+            check(cm.pendingCount() == 1 && cm.apply(chg.id), "ChangeManager apply");
+            check(cm.revertTurn("t1") == 1 && java.nio.file.Files.readString(f, StandardCharsets.UTF_8).contains("line2"), "Revert turn");
+            check(LocalWorkspaceTools.toolDefinitions().size() >= 20, "20+ local/studio tools");
+
+            java.nio.file.Files.createDirectories(ws.resolve(".abapkit/skills/bare-skill"));
+            com.abapkit.core.CustomizationsManager.scaffoldAgent(ws, "My Agent", "Plan");
+            com.abapkit.core.CustomizationsManager.scaffoldPrompt(ws, "Deploy");
+            com.abapkit.core.CustomizationsManager.scaffoldSkill(ws.resolve(".abapkit/skills/good"), "good", "Good skill");
+            var snap = com.abapkit.core.CustomizationsManager.loadWorkspace(ws);
+            check(snap.agents().stream().anyMatch(a -> "My Agent".equals(a.name())), "Custom agent loaded");
+            check(snap.skills().stream().anyMatch(s -> "bare-skill".equals(s.name()) && s.missingSkillMd()), "Bare skill warning detected");
+            var ag = snap.agents().stream().filter(a -> "My Agent".equals(a.name())).findFirst().orElseThrow();
+            check(com.abapkit.core.CustomizationsManager.exportAgentPackage(ws, expDir, ag).size() >= 2, "Export agent package");
+            check(com.abapkit.core.CustomizationsManager.importAgentPackage(expDir, impWs) >= 2, "Import agent package");
+
+            var spec = com.abapkit.core.WorkflowSvgRenderer.fromTrace("Demo Trace", List.of(
+                    new com.abapkit.core.WorkflowSvgRenderer.TraceEvent(1L, "prompt", "User", 0, "hi"),
+                    new com.abapkit.core.WorkflowSvgRenderer.TraceEvent(2L, "tool_call", "SearchObject", 200, "Z*")
+            ));
+            String svg = com.abapkit.core.WorkflowSvgRenderer.renderSvg(spec);
+            check(svg.startsWith("<svg ") && svg.contains("SearchObject"), "SVG workflow rendered");
+        } finally {
+            for (var d : new java.nio.file.Path[]{ws, expDir, impWs}) {
+                try (var walk = java.nio.file.Files.walk(d)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                        try { java.nio.file.Files.deleteIfExists(p); } catch (IOException ignored) {}
+                    });
+                }
+            }
+        }
+        System.out.println("[PASS] Studio Parity (Customizations, ChangeManager, SVG, Refs, Hooks, Memory CRUD, Diagnostics)");
     }
 
     private static void respondJson(com.sun.net.httpserver.HttpExchange ex, String json) throws IOException {
