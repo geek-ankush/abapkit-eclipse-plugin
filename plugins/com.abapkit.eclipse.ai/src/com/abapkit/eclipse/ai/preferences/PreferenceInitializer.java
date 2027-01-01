@@ -21,6 +21,7 @@ public class PreferenceInitializer extends AbstractPreferenceInitializer {
         store.setDefault(PreferenceConstants.MCP_LEAN_TOOLS, true);
         store.setDefault(PreferenceConstants.MCP_CLEANUP_RUNNERS, true);
         store.setDefault(PreferenceConstants.MCP_WIRE_TRACE, false);
+        store.setDefault(PreferenceConstants.MCP_CONFIG_POLICY_PATH, "");
 
         store.setDefault(PreferenceConstants.SAP_URL, "");
         store.setDefault(PreferenceConstants.SAP_CLIENT, "100");

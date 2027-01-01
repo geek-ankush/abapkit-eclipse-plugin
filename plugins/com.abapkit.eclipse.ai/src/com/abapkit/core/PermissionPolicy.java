@@ -38,12 +38,18 @@ public final class PermissionPolicy {
         UserResponse requestApproval(String toolName, Map<String, Object> arguments, boolean destructive);
     }
 
+    private static final Set<String> READ_ONLY_GUI_AND_CONFIG = Set.of(
+            "GuiBridgeStatus", "GuiListSessions", "GuiGetScreen", "GuiVerifyFields",
+            "ConfigGetPolicyStatus", "ConfigListPackages", "ConfigVerifyAudit"
+    );
+
     private static final String[] MUTATING_PREFIXES = {
             "Create", "Modify", "SmartModify", "Patch", "Delete", "Activate",
             "Release", "ProposeAndDeploy", "RunClass", "ApplyHelperUpgrade",
             "Contribute", "Publish", "Unpublish", "LocalEdit", "LocalReplace",
             "LocalMultiReplace", "LocalInsert", "LocalApplyPatch", "LocalDelete",
-            "LocalRunCommand", "Gui"
+            "LocalRunCommand", "Gui", "ConfigPropose", "ConfigStart", "ConfigCheckpoint",
+            "ConfigEnd", "CleanupInactive"
     };
 
     private static final Set<String> DESTRUCTIVE_TOOLS = Set.of(
@@ -61,7 +67,7 @@ public final class PermissionPolicy {
 
     public static boolean isMutatingTool(String toolName) {
         if (toolName == null || toolName.isBlank()) return false;
-        if (PLAN_ALLOWED_TOOLS.contains(toolName)) return false;
+        if (PLAN_ALLOWED_TOOLS.contains(toolName) || READ_ONLY_GUI_AND_CONFIG.contains(toolName)) return false;
         if ("CallSapTool".equals(toolName)) return true;
         for (String prefix : MUTATING_PREFIXES) {
             if (toolName.startsWith(prefix)) return true;

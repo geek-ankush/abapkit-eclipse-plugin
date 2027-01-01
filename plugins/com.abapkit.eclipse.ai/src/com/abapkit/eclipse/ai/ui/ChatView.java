@@ -1172,12 +1172,67 @@ public class ChatView extends ViewPart {
                                 + "/review [notes] — audit Clean ABAP, performance & security\n"
                                 + "/doc [obj] — write ABAP doc comments and a summary for an object or attached code\n"
                                 + "/whereused <ZOBJ> — trace references for a Z*/Y* object\n"
+                                + "/graph <obj> — trace SRVB/SRVD/CDS/BDEF/CLAS/TABL relationships\n"
+                                + "/name <obj> [type] — validate naming convention & SAP collision\n"
+                                + "/inactive — inspect & recover inactive SAP objects\n"
+                                + "/traces — check ST05/ABAP/memory/Cross/SQLM performance traces\n"
+                                + "/lint [Cloud|Standard] — run AbapLint on active editor/selection\n"
+                                + "/note <num> — preview SAP Note / KBA & prerequisites\n"
+                                + "/help-sap <query> — search SAP Help & ABAP feature matrix\n"
+                                + "/config-status — check Config Agent policy & audit chain\n"
+                                + "/gui-status — check Windows SAP GUI Scripting bridge status\n"
+                                + "/mcp-tools [category] — browse all 286 abapkit-mcp tools\n"
                                 + "/verify [notes] — spawn a read-only verifier sub-agent\n"
                                 + "/agents — toggle Sub-Agents panel\n"
                                 + "/clear — archive this chat and start fresh\n"
                                 + "#refs: #editor #selection #problems #changes #file:<path> #skill:<name> #knowledge:<name> #fetch:<url>\n"
                                 + "@participants: @workspace @sap @abap @terminal @eclipse @agent"
                                 + customNote);
+                return true;
+            }
+            case "/mcp-tools" -> {
+                addInfoCard("ABAPKIT MCP Tool Catalog", com.abapkit.core.McpFeatureCatalog.formatOverview(rest));
+                return true;
+            }
+            case "/graph" -> {
+                sendActualPrompt("Call TraceObjectRelationships on " + (rest.isEmpty() ? "the active/recent RAP or CDS object" : rest)
+                        + " (include_where_used=false) and summarize the full SRVB -> SRVD -> DDLS -> BDEF -> CLAS -> TABL stack.");
+                return true;
+            }
+            case "/name" -> {
+                sendActualPrompt("Check naming conventions using CheckNamingConvention and (if applicable) ValidateObjectName for: "
+                        + (rest.isEmpty() ? "the planned object names in #selection" : rest));
+                return true;
+            }
+            case "/inactive" -> {
+                sendActualPrompt("Run GetInactiveObjects (user_only=true). If any objects are inactive, run CleanupInactiveObjects(action='syntax_check', user_only=true) and report errors clearly.");
+                return true;
+            }
+            case "/traces" -> {
+                sendActualPrompt("Run ListPerformanceTraces, GetSt05TraceState, ListMemorySnapshots, GetCrossTraces, and GetSqlmData"
+                        + (rest.isEmpty() ? "" : " (focus: " + rest + ")") + " and summarize key performance findings.");
+                return true;
+            }
+            case "/lint" -> {
+                String ver = rest.equalsIgnoreCase("Standard") ? "Standard" : "Cloud";
+                sendActualPrompt("#selection Run AbapLint (version='" + ver + "') on this ABAP code and summarize findings with fixes.");
+                return true;
+            }
+            case "/note" -> {
+                sendActualPrompt("Call " + (rest.contains(",") || rest.contains(" ") ? "SapNoteBatchLookup" : "SapNotePreview")
+                        + " for SAP Note(s): " + (rest.isEmpty() ? "(ask user for Note number)" : rest) + " and list status, URL, and prerequisite notes.");
+                return true;
+            }
+            case "/help-sap" -> {
+                sendActualPrompt("Use SapHelpSearch and AbapFeatureMatrix to answer: " + (rest.isEmpty() ? "#selection" : rest));
+                return true;
+            }
+            case "/config-status" -> {
+                sendActualPrompt("Call ConfigGetPolicyStatus and ConfigVerifyAudit to report the Config Agent policy ceiling, allow-listed SID/client, halt status, and audit chain integrity.");
+                return true;
+            }
+            case "/gui-status" -> {
+                sendActualPrompt("Call GuiBridgeStatus and GuiListSessions to check whether the optional Windows SAP GUI Scripting bridge is online and connected.");
                 return true;
             }
             case "/plan" -> {

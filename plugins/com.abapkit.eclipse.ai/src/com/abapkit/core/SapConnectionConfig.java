@@ -25,8 +25,38 @@ public record SapConnectionConfig(
         String sncPartnerName,
         String sncQop,
         String sncMyName,
-        String sncLib
+        String sncLib,
+        String configPolicyPath
 ) {
+    public SapConnectionConfig(
+            String nodeExecutable,
+            String mcpServerPath,
+            String sapUrl,
+            String sapClient,
+            String sapSysnr,
+            String sapUser,
+            String sapPassword,
+            boolean leanTools,
+            boolean tlsVerify,
+            boolean cleanupRunners,
+            boolean wireTrace,
+            String caFile,
+            String clientCertFile,
+            String clientKeyFile,
+            String sncMode,
+            String sncPartnerName,
+            String sncQop,
+            String sncMyName,
+            String sncLib
+    ) {
+        this(
+                nodeExecutable, mcpServerPath, sapUrl, sapClient, sapSysnr, sapUser, sapPassword,
+                leanTools, tlsVerify, cleanupRunners, wireTrace,
+                caFile, clientCertFile, clientKeyFile, sncMode, sncPartnerName, sncQop, sncMyName, sncLib,
+                ""
+        );
+    }
+
     public SapConnectionConfig(
             String nodeExecutable,
             String mcpServerPath,
@@ -43,7 +73,7 @@ public record SapConnectionConfig(
         this(
                 nodeExecutable, mcpServerPath, sapUrl, sapClient, sapSysnr, sapUser, sapPassword,
                 leanTools, tlsVerify, cleanupRunners, wireTrace,
-                "", "", "", "", "", "", "", ""
+                "", "", "", "", "", "", "", "", ""
         );
     }
 
@@ -67,6 +97,7 @@ public record SapConnectionConfig(
         putIfSet(env, "SAP_SNC_QOP", sncQop);
         putIfSet(env, "SAP_SNC_MYNAME", sncMyName);
         putIfSet(env, "SAP_SNC_LIB", sncLib);
+        putIfSet(env, "ABAPKIT_CONFIG_POLICY", configPolicyPath);
         return env;
     }
 

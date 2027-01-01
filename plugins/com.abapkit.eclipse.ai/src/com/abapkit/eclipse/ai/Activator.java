@@ -299,7 +299,8 @@ public class Activator extends AbstractUIPlugin {
                     active.sncPartnerName(),
                     active.sncQop(),
                     active.sncMyName(),
-                    active.sncLib()
+                    active.sncLib(),
+                    store.getString(PreferenceConstants.MCP_CONFIG_POLICY_PATH)
             );
         }
         String password = readSecret(PreferenceConstants.SAP_PASSWORD, "");

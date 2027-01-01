@@ -239,6 +239,7 @@ public final class AgentOrchestrator {
 
     private String effectiveSystemPrompt() {
         StringBuilder sb = new StringBuilder(systemPrompt);
+        sb.append(McpFeatureCatalog.systemPromptSection());
         if (cleanCoreEnabled) {
             sb.append("\n\nClean Core & ABAP Cloud Guidelines (ENABLED):\n")
                     .append("- RELEASED APIs FIRST: Always prefer SAP-released CDS views and RAP business objects ")
@@ -637,6 +638,8 @@ public final class AgentOrchestrator {
                                 runLifecycleHook("post", effectiveName, onStatus);
                                 trackMutationOutcome(effectiveName, effectiveArgs, toolOutput, mutatedUris, pendingActivationUris);
                                 toolOutput += CustomObjectScanner.buildReferenceHint(effectiveName, effectiveArgs, toolOutput);
+                                String errHint1 = McpFeatureCatalog.errorRecoveryHint(toolOutput);
+                                if (!errHint1.isEmpty()) toolOutput += "\n" + errHint1;
                             }
                         } else {
                             snapshotBeforeSapEdit(effectiveName, effectiveArgs, onStatus);
@@ -645,6 +648,8 @@ public final class AgentOrchestrator {
                             runLifecycleHook("post", effectiveName, onStatus);
                             trackMutationOutcome(effectiveName, effectiveArgs, toolOutput, mutatedUris, pendingActivationUris);
                             toolOutput += CustomObjectScanner.buildReferenceHint(effectiveName, effectiveArgs, toolOutput);
+                            String errHint2 = McpFeatureCatalog.errorRecoveryHint(toolOutput);
+                            if (!errHint2.isEmpty()) toolOutput += "\n" + errHint2;
                         }
                         telemetry.recordToolCall(effectiveName, looksLikeToolError(toolOutput));
                     }

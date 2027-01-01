@@ -14,6 +14,7 @@ public final class PreferenceConstants {
     public static final String MCP_LEAN_TOOLS = "abapkit.mcp.leanTools";
     public static final String MCP_CLEANUP_RUNNERS = "abapkit.mcp.cleanupRunners";
     public static final String MCP_WIRE_TRACE = "abapkit.mcp.wireTrace";
+    public static final String MCP_CONFIG_POLICY_PATH = "abapkit.mcp.configPolicyPath";
 
     public static final String SAP_URL = "abapkit.sap.url";
     public static final String SAP_CLIENT = "abapkit.sap.client";

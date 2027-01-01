@@ -618,14 +618,28 @@ public final class ByokLlmClient {
 
     @SuppressWarnings("unchecked")
     public static Object sanitizeGeminiSchema(Object node) {
+        return sanitizeGeminiSchema(node, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object sanitizeGeminiSchema(Object node, boolean inPropertiesMap) {
         if (node instanceof Map<?, ?> map) {
             Map<String, Object> clean = new LinkedHashMap<>();
             for (Map.Entry<?, ?> e : map.entrySet()) {
                 String k = String.valueOf(e.getKey());
+                if (inPropertiesMap) {
+                    // Keys inside a "properties" map are parameter names (e.g. "title", "pattern", "default") — never strip them!
+                    clean.put(k, sanitizeGeminiSchema(e.getValue(), false));
+                    continue;
+                }
                 if ("additionalProperties".equals(k) || "$schema".equals(k)
                         || "default".equals(k) || "pattern".equals(k)
                         || "examples".equals(k) || "$defs".equals(k)
                         || "definitions".equals(k) || "title".equals(k)) {
+                    continue;
+                }
+                if ("properties".equals(k)) {
+                    clean.put(k, sanitizeGeminiSchema(e.getValue(), true));
                     continue;
                 }
                 if ("type".equals(k) && e.getValue() instanceof List<?> typeList) {
@@ -639,13 +653,28 @@ public final class ByokLlmClient {
                     if (nullable) clean.put("nullable", true);
                     continue;
                 }
-                clean.put(k, sanitizeGeminiSchema(e.getValue()));
+                clean.put(k, sanitizeGeminiSchema(e.getValue(), false));
+            }
+            // Gemini rejects any required[] entry missing from sibling properties{}.
+            if (!inPropertiesMap && clean.containsKey("required") && clean.get("required") instanceof List<?> reqList) {
+                Map<?, ?> props = clean.get("properties") instanceof Map<?, ?> pm ? pm : Map.of();
+                List<Object> validReq = new ArrayList<>();
+                for (Object r : reqList) {
+                    if (r != null && props.containsKey(String.valueOf(r))) {
+                        validReq.add(r);
+                    }
+                }
+                if (validReq.isEmpty()) {
+                    clean.remove("required");
+                } else {
+                    clean.put("required", validReq);
+                }
             }
             return clean;
         }
         if (node instanceof List<?> list) {
             List<Object> clean = new ArrayList<>(list.size());
-            for (Object item : list) clean.add(sanitizeGeminiSchema(item));
+            for (Object item : list) clean.add(sanitizeGeminiSchema(item, false));
             return clean;
         }
         return node;

@@ -650,6 +650,33 @@ public final class CoreSelfTest {
         Map<String, Object> cleanSchema = (Map<String, Object>) ByokLlmClient.sanitizeGeminiSchema(
                 Map.of("type", List.of("string", "null"), "$defs", Map.of(), "title", "x"));
         check("string".equals(cleanSchema.get("type")) && Boolean.TRUE.equals(cleanSchema.get("nullable")), "Nullable union schema");
+        // Verify property names matching JSON Schema metadata keywords ("title", "pattern", "default") are preserved!
+        @SuppressWarnings("unchecked")
+        Map<String, Object> planCleaned = (Map<String, Object>) ByokLlmClient.sanitizeGeminiSchema(
+                Map.of("type", "object", "title", "RootMeta",
+                        "properties", Map.of(
+                                "title", Map.of("type", "string", "title", "InnerMeta"),
+                                "pattern", Map.of("type", "string"),
+                                "default", Map.of("type", "string")),
+                        "required", List.of("title", "pattern", "missing_prop")));
+        check(!planCleaned.containsKey("title"), "Metadata title stripped at schema root");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> planProps = (Map<String, Object>) planCleaned.get("properties");
+        check(planProps.containsKey("title") && planProps.containsKey("pattern") && planProps.containsKey("default"),
+                "Parameter names title/pattern/default preserved inside properties map");
+        @SuppressWarnings("unchecked")
+        List<String> validReq = (List<String>) planCleaned.get("required");
+        check(validReq.size() == 2 && validReq.contains("title") && validReq.contains("pattern") && !validReq.contains("missing_prop"),
+                "required[] filtered to defined properties");
+        // Validate EVERY local + PlanState + SubAgent tool schema passes Gemini property/required check
+        List<McpTool> allLocalAndMeta = new java.util.ArrayList<>(LocalWorkspaceTools.toolDefinitions());
+        allLocalAndMeta.add(PlanState.toolDefinition());
+        allLocalAndMeta.addAll(SubAgentManager.subAgentToolDefinitions());
+        for (McpTool t : allLocalAndMeta) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> s = (Map<String, Object>) ByokLlmClient.sanitizeGeminiSchema(t.inputSchema());
+            verifyGeminiRequiredDefined(t.name(), s);
+        }
 
         PermissionPolicy pol = new PermissionPolicy();
         check(pol.evaluate(ChatMode.PLAN, "LocalEditFile") == Decision.DENY, "PLAN denies edits");
@@ -689,6 +716,20 @@ public final class CoreSelfTest {
             ));
             String svg = com.abapkit.core.WorkflowSvgRenderer.renderSvg(spec);
             check(svg.startsWith("<svg ") && svg.contains("SearchObject"), "SVG workflow rendered");
+
+            // McpFeatureCatalog + Config Policy env + Gui*/Config* permission guards
+            check(com.abapkit.core.McpFeatureCatalog.families().size() >= 12, "12+ MCP feature families");
+            check(com.abapkit.core.McpFeatureCatalog.formatOverview("trace").contains("GetSt05TraceState"), "Catalog lists ST05 tool");
+            check(com.abapkit.core.McpFeatureCatalog.errorRecoveryHint("[locked HTTP 423] Locked").contains("ReleaseLock"), "Recovery hint for locked");
+            check(com.abapkit.core.McpFeatureCatalog.errorRecoveryHint("[auth HTTP 401] Denied").contains("authorization"), "Recovery hint for auth");
+            SapConnectionConfig polCfg = new SapConnectionConfig("node", "index.js", "https://dev:44300", "100", "00", "DEV", "",
+                    true, true, true, false, "", "", "", "", "", "", "", "", "C:\\cfg\\policy.json");
+            check("C:\\cfg\\policy.json".equals(polCfg.toEnvironment().get("ABAPKIT_CONFIG_POLICY")), "ABAPKIT_CONFIG_POLICY passed");
+            check(pol.evaluate(ChatMode.ASK, "GuiBridgeStatus") == Decision.ALLOW, "Read-only GuiBridgeStatus allowed in ASK");
+            check(pol.evaluate(ChatMode.ASK, "GuiFillForm") == Decision.DENY, "GuiFillForm denied in ASK");
+            check(pol.evaluate(ChatMode.ASK, "ConfigGetPolicyStatus") == Decision.ALLOW, "ConfigGetPolicyStatus allowed in ASK");
+            check(pol.evaluate(ChatMode.ASK, "ConfigStartRun") == Decision.DENY, "ConfigStartRun denied in ASK");
+            check(pol.evaluate(ChatMode.ASK, "CleanupInactiveObjects") == Decision.DENY, "CleanupInactiveObjects denied in ASK");
         } finally {
             for (var d : new java.nio.file.Path[]{ws, expDir, impWs}) {
                 try (var walk = java.nio.file.Files.walk(d)) {
@@ -699,6 +740,26 @@ public final class CoreSelfTest {
             }
         }
         System.out.println("[PASS] Studio Parity (Customizations, ChangeManager, SVG, Refs, Hooks, Memory CRUD, Diagnostics)");
+    }
+
+    private static void verifyGeminiRequiredDefined(String path, Map<?, ?> schema) {
+        if (schema == null) return;
+        Object reqObj = schema.get("required");
+        Object propsObj = schema.get("properties");
+        if (reqObj instanceof List<?> reqList) {
+            Map<?, ?> props = propsObj instanceof Map<?, ?> pm ? pm : Map.of();
+            for (Object r : reqList) {
+                check(props.containsKey(String.valueOf(r)), path + ": required '" + r + "' missing from properties");
+            }
+        }
+        if (propsObj instanceof Map<?, ?> props) {
+            for (Map.Entry<?, ?> e : props.entrySet()) {
+                if (e.getValue() instanceof Map<?, ?> child) verifyGeminiRequiredDefined(path + "." + e.getKey(), child);
+            }
+        }
+        if (schema.get("items") instanceof Map<?, ?> items) {
+            verifyGeminiRequiredDefined(path + "[]", items);
+        }
     }
 
     private static void respondJson(com.sun.net.httpserver.HttpExchange ex, String json) throws IOException {
