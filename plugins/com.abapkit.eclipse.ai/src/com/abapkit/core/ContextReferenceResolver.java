@@ -150,6 +150,24 @@ public final class ContextReferenceResolver {
                 {"/dump", "Inspect latest ST22 short dump"},
                 {"/debug", "Analyze runtime error / breakpoints"},
                 {"/whereused", "Trace Z*/Y* references"},
+                {"/graph", "Trace SRVB/SRVD/CDS/BDEF/CLAS/TABL stack"},
+                {"/name", "Validate naming convention & collision"},
+                {"/inactive", "Inspect & recover inactive SAP objects"},
+                {"/traces", "ST05/ABAP/memory/Cross/SQLM traces"},
+                {"/lint", "Run AbapLint (Cloud|Standard)"},
+                {"/note", "Preview SAP Note / KBA & prereqs"},
+                {"/help-sap", "Search SAP Help & feature matrix"},
+                {"/config-status", "Config Agent policy & audit chain"},
+                {"/gui-status", "SAP GUI Scripting bridge status"},
+                {"/mcp-tools", "Browse all 286 abapkit-mcp tools"},
+                {"/test", "Generate & run ABAP Unit tests"},
+                {"/checkpoints", "List pre-edit SAP rollback snapshots"},
+                {"/undo", "Restore latest SAP checkpoint"},
+                {"/continue", "Resume from where agent stopped"},
+                {"/retry", "Re-run the last prompt"},
+                {"/queue", "Queue a follow-up prompt"},
+                {"/verify", "Spawn read-only verifier sub-agent"},
+                {"/agents", "Toggle Sub-Agents panel"},
                 {"/visualize", "Render SVG workflow diagram"},
                 {"/diagnostics", "Show redacted Session Diagnostic Report"},
                 {"/export", "Export chat transcript as Markdown"},
@@ -175,6 +193,16 @@ public final class ContextReferenceResolver {
                 {"#fetch:", "Fetch HTTP/HTTPS page text"}
         };
         for (String[] r : refs) list.add(new AutocompleteEntry("#", r[0], r[0], r[1]));
+        if (studio != null) {
+            for (CustomizationsManager.SkillDefinition sk : studio.skills()) {
+                if (!sk.missingSkillMd()) {
+                    list.add(new AutocompleteEntry("#", "#skill:" + sk.name() + " ", "#skill:" + sk.name(), "[skill] " + sk.description()));
+                }
+            }
+            for (CustomizationsManager.KnowledgeFile kf : studio.knowledge()) {
+                list.add(new AutocompleteEntry("#", "#knowledge:" + kf.name() + " ", "#knowledge:" + kf.name(), "[knowledge] " + kf.relativePath()));
+            }
+        }
         String[][] parts = {
                 {"@workspace", "Local Eclipse workspace focus"},
                 {"@sap", "SAP ADT / MCP focus"},

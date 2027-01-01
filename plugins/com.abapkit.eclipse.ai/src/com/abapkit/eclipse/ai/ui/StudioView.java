@@ -21,10 +21,16 @@ import org.eclipse.jface.window.Window;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.layout.GridData;
 import org.eclipse.swt.layout.GridLayout;
+import org.eclipse.swt.graphics.Color;
+import org.eclipse.swt.graphics.Font;
+import org.eclipse.swt.graphics.FontData;
+import org.eclipse.swt.graphics.RGB;
 import org.eclipse.swt.widgets.Button;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.DirectoryDialog;
+import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Label;
+import org.eclipse.swt.widgets.Text;
 import org.eclipse.swt.widgets.Tree;
 import org.eclipse.swt.widgets.TreeItem;
 import org.eclipse.ui.IWorkbenchPage;
@@ -45,14 +51,52 @@ public class StudioView extends ViewPart {
 
     private Tree tree;
     private Label diagLabel;
+    private Text filterBox;
+    private Color bgMain;
+    private Color bgSurface;
+    private Color fgPrimary;
+    private Color fgMuted;
+    private Color accent;
+    private Color okColor;
+    private Color warnColor;
+    private Color errorColor;
+    private Font boldFont;
+    private Font smallFont;
 
     @Override
     public void createPartControl(Composite parent) {
-        parent.setLayout(new GridLayout(1, false));
+        initTheme(parent.getDisplay(), parent);
+        parent.setBackground(bgMain);
+        GridLayout rootGl = new GridLayout(1, false);
+        rootGl.marginWidth = 0; rootGl.marginHeight = 0; rootGl.verticalSpacing = 0;
+        parent.setLayout(rootGl);
+
+        Composite header = new Composite(parent, SWT.NONE);
+        header.setBackground(bgSurface);
+        header.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
+        GridLayout hl = new GridLayout(2, false);
+        hl.marginWidth = 10; hl.marginHeight = 8; hl.horizontalSpacing = 8;
+        header.setLayout(hl);
+
+        Label title = new Label(header, SWT.NONE);
+        title.setText("◆ AbapKit Studio");
+        title.setFont(boldFont);
+        title.setBackground(bgSurface);
+        title.setForeground(fgPrimary);
+        title.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
+
+        diagLabel = new Label(header, SWT.NONE);
+        diagLabel.setFont(smallFont);
+        diagLabel.setBackground(bgSurface);
+        diagLabel.setForeground(okColor);
+        diagLabel.setText("● 0 diagnostics");
 
         Composite bar = new Composite(parent, SWT.NONE);
+        bar.setBackground(bgSurface);
         bar.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
-        bar.setLayout(new GridLayout(6, false));
+        GridLayout bl = new GridLayout(6, false);
+        bl.marginWidth = 10; bl.marginHeight = 4; bl.horizontalSpacing = 5;
+        bar.setLayout(bl);
 
         makeBtn(bar, "+ Agent", () -> scaffold("agent"));
         makeBtn(bar, "+ Prompt", () -> scaffold("prompt"));
@@ -61,22 +105,78 @@ public class StudioView extends ViewPart {
         makeBtn(bar, "Import", this::importAgent);
         makeBtn(bar, "Refresh", this::refresh);
 
-        diagLabel = new Label(parent, SWT.NONE);
-        diagLabel.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
-        diagLabel.setText("0 diagnostics");
+        Composite filterWrap = new Composite(parent, SWT.NONE);
+        filterWrap.setBackground(bgMain);
+        filterWrap.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
+        GridLayout fwl = new GridLayout(1, false);
+        fwl.marginWidth = 10; fwl.marginHeight = 6;
+        filterWrap.setLayout(fwl);
 
-        tree = new Tree(parent, SWT.BORDER | SWT.SINGLE);
+        filterBox = new Text(filterWrap, SWT.BORDER | SWT.SEARCH);
+        filterBox.setMessage("Filter agents, prompts, skills, knowledge, hooks…");
+        filterBox.setBackground(bgSurface);
+        filterBox.setForeground(fgPrimary);
+        filterBox.setFont(smallFont);
+        filterBox.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
+        filterBox.addModifyListener(e -> refresh());
+
+        tree = new Tree(parent, SWT.SINGLE | SWT.FULL_SELECTION);
+        tree.setBackground(bgMain);
+        tree.setForeground(fgPrimary);
         tree.setLayoutData(new GridData(GridData.FILL_BOTH));
         tree.addListener(SWT.MouseDoubleClick, e -> openSelected());
 
+        parent.addDisposeListener(e -> disposeResources());
         refresh();
+    }
+
+    private void initTheme(Display display, Composite parent) {
+        RGB base = parent.getBackground().getRGB();
+        int luma = (base.red * 299 + base.green * 587 + base.blue * 114) / 1000;
+        boolean dark = luma < 140 || Display.isSystemDarkTheme();
+        if (dark) {
+            bgMain = new Color(display, 20, 22, 26);
+            bgSurface = new Color(display, 26, 29, 36);
+            fgPrimary = new Color(display, 238, 241, 246);
+            fgMuted = new Color(display, 148, 156, 174);
+            accent = new Color(display, 96, 165, 250);
+            okColor = new Color(display, 52, 211, 153);
+            warnColor = new Color(display, 251, 191, 36);
+            errorColor = new Color(display, 248, 113, 113);
+        } else {
+            bgMain = new Color(display, 246, 248, 252);
+            bgSurface = new Color(display, 255, 255, 255);
+            fgPrimary = new Color(display, 24, 28, 36);
+            fgMuted = new Color(display, 96, 106, 122);
+            accent = new Color(display, 37, 99, 235);
+            okColor = new Color(display, 16, 185, 129);
+            warnColor = new Color(display, 217, 119, 6);
+            errorColor = new Color(display, 220, 38, 38);
+        }
+        FontData fd = display.getSystemFont().getFontData()[0];
+        boldFont = new Font(display, new FontData(fd.getName(), fd.getHeight(), SWT.BOLD));
+        smallFont = new Font(display, new FontData(fd.getName(), Math.max(8, fd.getHeight() - 1), SWT.NORMAL));
+    }
+
+    private void disposeResources() {
+        for (Color c : new Color[]{bgMain, bgSurface, fgPrimary, fgMuted, accent, okColor, warnColor, errorColor}) {
+            if (c != null && !c.isDisposed()) c.dispose();
+        }
+        for (Font f : new Font[]{boldFont, smallFont}) {
+            if (f != null && !f.isDisposed()) f.dispose();
+        }
     }
 
     private Button makeBtn(Composite parent, String label, Runnable action) {
         Button b = new Button(parent, SWT.PUSH);
         b.setText(label.replace("&", "&&"));
+        b.setFont(smallFont);
         b.addListener(SWT.Selection, e -> action.run());
         return b;
+    }
+
+    private boolean matchesFilter(String text, String q) {
+        return q.isEmpty() || (text != null && text.toLowerCase().contains(q));
     }
 
     private Path workspaceRoot() {
@@ -92,73 +192,115 @@ public class StudioView extends ViewPart {
     public void refresh() {
         if (tree == null || tree.isDisposed()) return;
         tree.removeAll();
+        String q = (filterBox == null || filterBox.isDisposed()) ? "" : filterBox.getText().trim().toLowerCase();
         Path ws = workspaceRoot();
         StudioSnapshot snap = CustomizationsManager.loadWorkspace(ws);
 
         TreeItem agentsNode = addGroup("Agents (" + snap.agents().size() + ")");
         for (AgentDefinition a : snap.agents()) {
+            String txt = a.name() + "  [" + a.mode() + (a.builtin() ? " · built-in" : "") + "]";
+            if (!matchesFilter(txt + " " + a.description(), q)) continue;
             TreeItem ti = new TreeItem(agentsNode, SWT.NONE);
-            ti.setText(a.name() + "  [" + a.mode() + (a.builtin() ? " · built-in" : "") + "]");
+            ti.setText(txt);
+            ti.setForeground(a.builtin() ? okColor : fgPrimary);
             ti.setData(a);
         }
 
         TreeItem promptsNode = addGroup("Prompts (" + snap.prompts().size() + ")");
         for (PromptFile p : snap.prompts()) {
+            String txt = "/" + p.name() + " — " + p.description();
+            if (!matchesFilter(txt, q)) continue;
             TreeItem ti = new TreeItem(promptsNode, SWT.NONE);
-            ti.setText("/" + p.name() + " — " + p.description());
+            ti.setText(txt);
+            ti.setForeground(fgPrimary);
             ti.setData(p);
         }
 
         TreeItem skillsNode = addGroup("Skills (" + snap.skills().size() + ")");
         for (SkillDefinition s : snap.skills()) {
+            String txt = (s.missingSkillMd() ? "⚠ " : "") + s.name() + " — " + s.description();
+            if (!matchesFilter(txt, q)) continue;
             TreeItem ti = new TreeItem(skillsNode, SWT.NONE);
-            ti.setText((s.missingSkillMd() ? "⚠ " : "") + s.name() + " — " + s.description());
+            ti.setText(txt);
+            ti.setForeground(s.missingSkillMd() ? warnColor : fgPrimary);
             ti.setData(s);
         }
 
         TreeItem instrNode = addGroup("Instructions (" + snap.instructions().size() + ")");
         for (var i : snap.instructions()) {
+            String txt = i.label() + (i.applyTo() == null ? " [always]" : " [" + i.applyTo() + "]");
+            if (!matchesFilter(txt, q)) continue;
             TreeItem ti = new TreeItem(instrNode, SWT.NONE);
-            ti.setText(i.label() + (i.applyTo() == null ? " [always]" : " [" + i.applyTo() + "]"));
+            ti.setText(txt);
+            ti.setForeground(fgMuted);
             ti.setData(i.filePath());
         }
 
         TreeItem knowNode = addGroup("Knowledge Files (" + snap.knowledge().size() + ")");
         for (var k : snap.knowledge()) {
+            String txt = k.relativePath() + " (" + Math.max(1, k.sizeBytes() / 1024) + " KB)";
+            if (!matchesFilter(txt, q)) continue;
             TreeItem ti = new TreeItem(knowNode, SWT.NONE);
-            ti.setText(k.relativePath() + " (" + Math.max(1, k.sizeBytes() / 1024) + " KB)");
+            ti.setText(txt);
+            ti.setForeground(fgPrimary);
             ti.setData(k.filePath());
         }
 
         TreeItem hooksNode = addGroup("Hooks (" + snap.hooks().size() + ")");
         for (var h : snap.hooks()) {
+            String txt = h.event() + (h.matcher() == null ? "" : " (" + h.matcher() + ")") + " -> " + h.command();
+            if (!matchesFilter(txt, q)) continue;
             TreeItem ti = new TreeItem(hooksNode, SWT.NONE);
-            ti.setText(h.event() + (h.matcher() == null ? "" : " (" + h.matcher() + ")") + " -> " + h.command());
+            ti.setText(txt);
+            ti.setForeground(fgMuted);
         }
 
         var extMcp = MultiMcpManager.loadWorkspaceConfigs(ws);
         TreeItem mcpNode = addGroup("MCP Servers (" + (1 + extMcp.size()) + ")");
-        new TreeItem(mcpNode, SWT.NONE).setText("abapkit-mcp (built-in SAP ADT)");
+        if (matchesFilter("abapkit-mcp built-in SAP ADT 286 tools", q)) {
+            TreeItem built = new TreeItem(mcpNode, SWT.NONE);
+            built.setText("abapkit-mcp (built-in · 286 tools)");
+            built.setForeground(okColor);
+        }
         for (var m : extMcp) {
-            new TreeItem(mcpNode, SWT.NONE).setText(m.id() + " [" + (m.enabled() ? "enabled" : "disabled") + "] — " + m.command());
+            String txt = m.id() + " [" + (m.enabled() ? "enabled" : "disabled") + "] — " + m.command();
+            if (!matchesFilter(txt, q)) continue;
+            TreeItem ti = new TreeItem(mcpNode, SWT.NONE);
+            ti.setText(txt);
+            ti.setForeground(m.enabled() ? fgPrimary : fgMuted);
         }
 
         if (!snap.diagnostics().isEmpty()) {
             TreeItem diagNode = addGroup("Diagnostics (" + snap.diagnostics().size() + ")");
+            diagNode.setForeground(warnColor);
             for (DiagnosticItem d : snap.diagnostics()) {
-                new TreeItem(diagNode, SWT.NONE).setText("[" + d.severity() + "] " + d.message());
+                TreeItem ti = new TreeItem(diagNode, SWT.NONE);
+                ti.setText("[" + d.severity() + "] " + d.message());
+                ti.setForeground("error".equalsIgnoreCase(d.severity()) ? errorColor : warnColor);
             }
             diagNode.setExpanded(true);
         }
 
         agentsNode.setExpanded(true);
         skillsNode.setExpanded(true);
-        diagLabel.setText(snap.diagnostics().size() + " diagnostic(s) · double-click item to open or scaffold");
+        if (!q.isEmpty()) {
+            promptsNode.setExpanded(true);
+            instrNode.setExpanded(true);
+            knowNode.setExpanded(true);
+            hooksNode.setExpanded(true);
+            mcpNode.setExpanded(true);
+        }
+        int dCount = snap.diagnostics().size();
+        diagLabel.setText((dCount == 0 ? "● " : "⚠ ") + dCount + " diagnostic" + (dCount == 1 ? "" : "s"));
+        diagLabel.setForeground(dCount == 0 ? okColor : warnColor);
+        diagLabel.getParent().layout(true);
     }
 
     private TreeItem addGroup(String title) {
         TreeItem ti = new TreeItem(tree, SWT.NONE);
         ti.setText(title.replace("&", "&&"));
+        ti.setFont(boldFont);
+        ti.setForeground(accent);
         return ti;
     }
 
